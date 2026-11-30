@@ -3,6 +3,7 @@ package com.rohankanjani.lull
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.rohankanjani.lull.bedjetkit.Generation
@@ -27,8 +28,11 @@ class LiveNotificationsTest {
 
     @Before
     fun allowNotifications() {
-        InstrumentationRegistry.getInstrumentation().uiAutomation
-            .grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        // The permission only exists from Android 13; before that notifications are allowed unless turned off.
+        if (Build.VERSION.SDK_INT >= 33) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation
+                .grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     @After
