@@ -60,7 +60,9 @@ class AccessibilityTest {
             audit()
             compose.onNodeWithText("Off").performScrollTo().performClick()
 
-            compose.onNode(hasContentDescription("BedJet,", substring = true)).performClick()
+            // At the largest text the Remote is taller than the screen, so turning it off scrolled the BedJet's pill
+            // out of sight, where a tap lands nowhere. Scroll back to it first.
+            compose.onNode(hasContentDescription("BedJet,", substring = true)).performScrollTo().performClick()
             compose.waitFor(hasText("Done"))
             audit()
             // BedJets nearby, each row read with its kind and signal.
