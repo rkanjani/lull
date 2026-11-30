@@ -24,9 +24,8 @@ TEAM_ID = "7786XZ3V4B"
 PROJECT = "Lull.xcodeproj"
 PACKAGE_NAME = "com.rohankanjani.lull"
 
-# Reads a build setting of the app target. `sh` runs from the fastlane folder, hence the "../".
 # Builds the iPhone app without the Apple Watch app inside it, for releases before the watch app is set up in App Store
-# Connect. Only this checkout's project changes, as the signing settings below do too.
+# Connect. Only this checkout's project and Info.plist change, as the signing settings below do too.
 def leave_out_watch_app
   require "xcodeproj"
   project = Xcodeproj::Project.open("../#{PROJECT}")
@@ -37,8 +36,12 @@ def leave_out_watch_app
     phase.files.select { |file| watch.call(file.display_name) }.each { |file| phase.remove_build_file(file) }
   end
   project.save
+  # The Bluetooth background modes are only for running the watch's errands while Lull is closed. Without the watch
+  # app nothing uses them, and App Review asks about background modes an app doesn't use (guideline 2.5.4).
+  sh("plutil", "-remove", "UIBackgroundModes", "../Lull/Info.plist", log: false)
 end
 
+# Reads a build setting of the app target. `sh` runs from the fastlane folder, hence the "../".
 def build_setting(name)
   output = sh("xcodebuild", "-showBuildSettings", "-project", "../#{PROJECT}", "-target", "Lull", log: false)
   output[/^\s*#{name} = (.+)$/, 1].to_s.strip

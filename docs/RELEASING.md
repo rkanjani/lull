@@ -13,7 +13,8 @@ Each workflow skips pushes that only touch the other platform. Both run for chan
 such as the version in `Lull.xcodeproj`.
 
 The watch apps go out only once the `WATCH_APPS_RELEASE` repository variable is `true`. Until then the
-iPhone app is built without the Apple Watch app inside it, and the Wear OS app isn't uploaded, so the store
+iPhone app is built without the Apple Watch app inside it (and without the Bluetooth background modes, which
+only the watch's errands use), and the Wear OS app isn't uploaded, so the store
 setup the watch apps need (below) never holds up a release. Once it's done:
 
 ```bash

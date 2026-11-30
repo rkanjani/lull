@@ -1,10 +1,10 @@
-Lull now works with more than one BedJet, and you choose which ones.
+Follow your night without opening Lull.
 
-• Pick your BedJet from a list of those nearby, with their signal strength. Lull only connects to BedJets you picked, so it never ends up on your partner's.
-• Connect to several BedJets at once, for example one on each side of the bed, and switch between them from the top of the screen. Each has its own schedule and history.
-• Give each BedJet a nickname, such as "My side".
+• A Live Activity shows each running BedJet on the Lock Screen and in the Dynamic Island, with its mode, temperature and time left. With a BedJet on each side of the bed, both share one.
+• New Both Sides widget shows two BedJets side by side.
+• New Quick Remote widget sets your BedJet with one tap, using buttons you choose.
+• Tonight has a layout of its own in StandBy, easy to read from across the room.
 
-Also new:
-• Widgets for the Home Screen, Lock Screen and StandBy show tonight's schedule, the night in progress and last night.
-• Start your night from Control Center, the Action button or Siri.
-• Lull works fully with VoiceOver and larger text, with higher contrast throughout.
+Also fixed:
+• The Remote's shut-off timer keeps counting when you change the fan or temperature.
+• A widget or control never takes over a BedJet another phone is using.
