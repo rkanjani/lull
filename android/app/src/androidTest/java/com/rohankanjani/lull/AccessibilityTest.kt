@@ -2,7 +2,6 @@ package com.rohankanjani.lull
 
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -61,18 +60,14 @@ class AccessibilityTest {
             audit()
             compose.onNodeWithText("Off").performScrollTo().performClick()
 
-            compose.onNode(hasContentDescription("BedJet,", substring = true)).performClick()
+            // At the largest text the Remote is taller than the screen, so turning it off scrolled the BedJet's pill
+            // out of sight, where a tap lands nowhere. Scroll back to it first.
+            compose.onNode(hasContentDescription("BedJet,", substring = true)).performScrollTo().performClick()
             compose.waitFor(hasText("Done"))
             audit()
             // BedJets nearby, each row read with its kind and signal.
             compose.onNodeWithText("Add Another BedJet").performScrollTo().performClick()
-            // TEMPORARY diagnostic (scratch branch only): show what's on screen if the row never appears.
-            try {
-                compose.waitFor(hasContentDescription("BEDJET-DEMO · 5F2C, BedJet 3, fair signal"))
-            } catch (e: Throwable) {
-                throw AssertionError("Nearby row missing at text size $textSize. Tree:\n" +
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes().joinToString("\n") { it.printTree() }, e)
-            }
+            compose.waitFor(hasContentDescription("BEDJET-DEMO · 5F2C, BedJet 3, fair signal"))
             audit()
             compose.onNodeWithContentDescription("Back").performClick()
             compose.waitFor(hasText("Done"))
@@ -128,10 +123,3 @@ class AccessibilityTest {
     }
 }
 
-
-private fun SemanticsNode.printTree(depth: Int = 0): String {
-    val label = config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString() ?: ""
-    val text = config.getOrNull(SemanticsProperties.Text)?.joinToString { it.text } ?: ""
-    val line = "  ".repeat(depth) + "[$label] {$text} ${boundsInRoot}"
-    return (listOf(line) + children.map { it.printTree(depth + 1) }).joinToString("\n")
-}
