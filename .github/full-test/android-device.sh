@@ -4,6 +4,21 @@ api="$1"
 status=0
 ./gradlew :app:connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.notClass=com.rohankanjani.lull.StoreScreenshots --continue || { echo "::error::connected tests failed on API $api"; status=1; }
+# Print every test that didn't pass, with the start of its stack trace, since artifacts can't be read from where these results are checked.
+python3 - <<'PY'
+import glob, xml.etree.ElementTree as ET
+total = failed = 0
+for path in glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml", recursive=True):
+    for case in ET.parse(path).getroot().iter("testcase"):
+        total += 1
+        for bad in list(case.findall("failure")) + list(case.findall("error")):
+            failed += 1
+            text = (bad.text or bad.get("message") or "").strip().splitlines()
+            print(f"FAILED {case.get('classname')}.{case.get('name')}")
+            for line in text[:12]:
+                print("    " + line)
+print(f"Instrumented tests: {total} run, {failed} failed")
+PY
 adb uninstall com.rohankanjani.lull >/dev/null 2>&1
 adb uninstall com.rohankanjani.lull.test >/dev/null 2>&1
 adb install app/build/outputs/apk/release/app-release.apk || { echo "::error::release install failed"; exit 1; }
