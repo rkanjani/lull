@@ -15,7 +15,7 @@ for path in glob.glob("app/build/outputs/androidTest-results/connected/**/*.xml"
             failed += 1
             text = (bad.text or bad.get("message") or "").strip().splitlines()
             print(f"FAILED {case.get('classname')}.{case.get('name')}")
-            for line in text[:12]:
+            for line in text[:(250 if 'Tree:' in (bad.text or '') else 12)]:
                 print("    " + line)
 print(f"Instrumented tests: {total} run, {failed} failed")
 PY
