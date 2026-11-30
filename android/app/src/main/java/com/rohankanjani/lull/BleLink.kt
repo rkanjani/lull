@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -580,7 +581,7 @@ class BleLink(
 
     private fun BluetoothGatt.write(characteristic: BluetoothGattCharacteristic, data: ByteArray): Boolean =
         if (Build.VERSION.SDK_INT >= 33) {
-            writeCharacteristic(characteristic, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+            writeCharacteristic(characteristic, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             characteristic.value = data
@@ -594,7 +595,7 @@ class BleLink(
         val descriptor = characteristic.getDescriptor(CLIENT_CONFIG) ?: return false
         val enable = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
         return if (Build.VERSION.SDK_INT >= 33) {
-            writeDescriptor(descriptor, enable) == BluetoothGatt.GATT_SUCCESS
+            writeDescriptor(descriptor, enable) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             descriptor.value = enable
