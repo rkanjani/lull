@@ -1,0 +1,216 @@
+# Temporary: the full pre-release test pass for 1.3. Not for merging.
+name: Full test (1.3)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-tests:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo xcode-select -s /Applications/Xcode_26.2.app
+      - name: List simulators
+        run: xcrun simctl list devices available | grep -E "iPhone 17 Pro|Apple Watch Series 11" || true
+      - name: BedJetKit
+        working-directory: BedJetKit
+        run: swift test 2>&1 | tail -40
+      - name: iPhone app tests (LullTests and LullUITests, without store screenshots)
+        run: |
+          set -o pipefail
+          xcodebuild test -project Lull.xcodeproj -scheme Lull \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+            -skip-testing:LullUITests/StoreScreenshots \
+            -resultBundlePath build/Lull.xcresult 2>&1 | grep -E "Test Case .*(passed|failed)|error:|Executed|\*\* TEST" | tail -400
+      - name: Summary of failures
+        if: always()
+        run: xcrun xcresulttool get test-results summary --path build/Lull.xcresult || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lull-xcresult
+          path: build/Lull.xcresult
+          retention-days: 5
+
+  ios-watch-tests:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo xcode-select -s /Applications/Xcode_26.2.app
+      - name: Watch app tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project Lull.xcodeproj -scheme LullWatch \
+            -destination 'platform=watchOS Simulator,name=Apple Watch Series 11 (46mm)' 2>&1 \
+            | grep -E "Test Case .*(passed|failed)|error:|Executed|\*\* TEST" | tail -200
+
+  ios-release-rehearsal:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo xcode-select -s /Applications/Xcode_26.2.app
+      - uses: ruby/setup-ruby@14594264cd68ce8a2345dd349bc3d138a4ef85c8 # v1.327.0
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: Strip the watch app the way the release lane does
+        working-directory: fastlane
+        run: |
+          bundle exec ruby -e '
+            PROJECT = "Lull.xcodeproj"
+            def sh(*args, log: true) = system(*args) || raise("failed: #{args.join(" ")}")
+            source = File.read("Fastfile")[/^def leave_out_watch_app\n.*?^end\n/m] or raise "no leave_out_watch_app"
+            eval(source)
+            leave_out_watch_app'
+          git -C .. diff --stat
+          cat ../Lull/Info.plist
+      - name: Archive Release (unsigned) and check no watch app is inside
+        run: |
+          set -o pipefail
+          xcodebuild archive -project Lull.xcodeproj -scheme Lull -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/Lull.xcarchive \
+            CODE_SIGNING_ALLOWED=NO MARKETING_VERSION=1.3 CURRENT_PROJECT_VERSION=99 -quiet 2>&1 | tail -50
+          APP=build/Lull.xcarchive/Products/Applications/Lull.app
+          ls "$APP" "$APP/PlugIns"
+          test ! -e "$APP/Watch" && echo "OK: no Watch folder"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$APP/Info.plist" && exit 1 || echo "OK: no background modes"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/PlugIns/LullWidgets.appex/Info.plist"
+      - name: Launch a Release build on the simulator with no BedJet and check it stays up
+        run: |
+          set -o pipefail
+          xcodebuild build -project Lull.xcodeproj -scheme Lull -configuration Release \
+            -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO -quiet 2>&1 | tail -30
+          UDID=$(xcrun simctl list devices available | grep "iPhone 17 Pro (" | head -1 | grep -oE '[0-9A-F-]{36}')
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" build/dd/Build/Products/Release-iphonesimulator/Lull.app
+          xcrun simctl launch "$UDID" com.rohankanjani.lull
+          sleep 20
+          xcrun simctl spawn "$UDID" launchctl list | grep -i lull
+          xcrun simctl io "$UDID" screenshot build/release-launch.png
+          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i lull && exit 1 || echo "OK: no crash report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-release-launch
+          path: build/release-launch.png
+          retention-days: 5
+
+  android-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Unit tests, release bundles (as the Play lane builds them) and lint
+        working-directory: android
+        run: ./gradlew :bedjetkit:test :app:testDebugUnitTest :wear:testDebugUnitTest bundleRelease :app:assembleRelease :wear:assembleRelease :app:lintRelease :wear:lintRelease --continue
+      - name: Version of the release bundle
+        if: always()
+        run: |
+          ls -la android/app/build/outputs/bundle/release android/wear/build/outputs/bundle/release || true
+          $ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/aapt2 dump badging android/app/build/outputs/apk/release/app-release.apk | head -3 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-reports
+          path: |
+            android/*/build/reports/
+            android/*/build/test-results/
+          retention-days: 5
+
+  android-device-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [31, 36]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Build test and release APKs
+        working-directory: android
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease
+      - name: Instrumented tests, then launch the release build and check for crashes
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          working-directory: android
+          script: bash ../.github/full-test/android-device.sh ${{ matrix.api }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-device-${{ matrix.api }}
+          path: |
+            android/app/build/reports/androidTests/
+            android/app/build/outputs/androidTest-results/
+            android/app/build/release-launch-*.png
+          retention-days: 5
+
+  wear-device-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Build
+        working-directory: android
+        run: ./gradlew :wear:assembleDebug :wear:assembleDebugAndroidTest
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: android-wear
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          working-directory: android
+          script: ./gradlew :wear:connectedDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wear-device
+          path: android/wear/build/reports/androidTests/
+          retention-days: 5
