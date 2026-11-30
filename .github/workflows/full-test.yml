@@ -46,11 +46,23 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo xcode-select -s /Applications/Xcode_26.2.app
+      - name: Pick a watch simulator (download watchOS if the runner has none)
+        id: sim
+        run: |
+          xcrun simctl list runtimes
+          pick() { xcrun simctl list devices available -j | python3 -c "import json,sys
+          d=json.load(sys.stdin)['devices']
+          ids=[x['udid'] for r,v in d.items() if 'watchOS' in r for x in v if 'Apple Watch' in x['name']]
+          print(ids[-1] if ids else '')"; }
+          ID=$(pick)
+          if [ -z "$ID" ]; then xcodebuild -downloadPlatform watchOS; ID=$(pick); fi
+          xcrun simctl list devices available | grep -B1 -A0 "$ID" || true
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
       - name: Watch app tests
         run: |
           set -o pipefail
           xcodebuild test -project Lull.xcodeproj -scheme LullWatch \
-            -destination 'platform=watchOS Simulator,name=Apple Watch Series 11 (46mm)' 2>&1 \
+            -destination 'platform=watchOS Simulator,id=${{ steps.sim.outputs.id }}' 2>&1 \
             | grep -E "Test Case .*(passed|failed)|error:|Executed|\*\* TEST" | tail -200
 
   ios-release-rehearsal:
