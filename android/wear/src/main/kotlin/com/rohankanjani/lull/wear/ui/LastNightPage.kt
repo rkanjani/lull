@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -32,7 +33,6 @@ import com.rohankanjani.lull.ui.Theme
 import com.rohankanjani.lull.wear.WatchModel
 import com.rohankanjani.lull.widgets.clock
 import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 /** How the BedJet ran last night, and the room temperature through it, as the Last Night widget shows. */
 @Composable
@@ -45,7 +45,9 @@ fun LastNightPage(model: WatchModel, now: Long) {
         EmptyMessage(Icons.Filled.History, "No nights yet", "Nights with your BedJet show up here the morning after.")
         return
     }
-    val title = night.evening.format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(Locale.getDefault(), "EEEMMMd")))
+    // Read through the configuration, so the page redraws in a new language.
+    val locale = LocalConfiguration.current.locales[0]
+    val title = night.evening.format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, "EEEMMMd")))
     val names = night.scheduleNames.joinToString(", ")
     val rooms = night.entries.mapNotNull { it.room }
     val room = rooms.minOrNull()?.let { low ->
