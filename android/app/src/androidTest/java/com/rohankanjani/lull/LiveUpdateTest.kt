@@ -37,8 +37,11 @@ class LiveUpdateTest {
     @Before
     fun launch() {
         // Lull asks the first time a BedJet runs; granted here so the system's prompt doesn't cover the screen.
-        InstrumentationRegistry.getInstrumentation().uiAutomation
-            .grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        // The permission only exists from Android 13; before that notifications are allowed unless turned off.
+        if (Build.VERSION.SDK_INT >= 33) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation
+                .grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        }
         scenario = launchLull(ephemeral = false)
     }
 
