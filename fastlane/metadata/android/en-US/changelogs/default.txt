@@ -1,7 +1,9 @@
 Lull for Android is here.
 
-• Plan the whole night as phases and save it to your BedJet 3 or BedJet V2, which runs it while your phone sleeps.
-• Use the Remote for cool, heat, turbo and more, with fan, temperature and a shut-off timer.
-• History shows what your BedJet did each night and every change you made.
-• One on each side of the bed? Add both BedJets and switch between them.
-• Works with TalkBack and the largest text sizes.
+• Plan the night as phases and save it to your BedJet 3 or V2, which runs it while your phone sleeps.
+• Remote for cool, heat, turbo and more, with fan, temperature and a shut-off timer.
+• History of every night and change.
+• Two BedJets? Add both and switch between them.
+• Live Update shows a running BedJet in the status bar.
+• Home Screen widgets, Quick Settings tiles and shortcuts.
+• Works with TalkBack and large text.
