@@ -86,4 +86,5 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.glance.appwidget.testing)
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0") // TEMPORARY, scratch branch only
 }
