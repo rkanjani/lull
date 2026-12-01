@@ -30,7 +30,7 @@ jobs:
           xcrun simctl boot "$UDID" || true; xcrun simctl bootstatus "$UDID" -b
           xcodebuild build -project Lull.xcodeproj -scheme Lull -destination "id=$UDID" -derivedDataPath build/dd -quiet 2>&1 | tail -20
           APP=$(ls -d build/dd/Build/Products/Debug-iphonesimulator/Lull.app)
-          ls "$APP/PlugIns" "$APP/Watch" 2>&1
+          ls "$APP/PlugIns" "$APP/Watch" 2>&1 || true
           codesign -d --entitlements :- "$APP/PlugIns/LullWidgets.appex" 2>&1 | head -30
           plutil -p "$APP/PlugIns/LullWidgets.appex/Info.plist" | head -30
           xcrun simctl install "$UDID" "$APP"
