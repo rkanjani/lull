@@ -1,0 +1,47 @@
+# Temporary: does the system see Lull's widget extension on the simulator, for 1.3 and for 1.2 (live)? Not for merging.
+name: Widget extension check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [head, 33a8755]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - if: matrix.ref != 'head'
+        run: git checkout -q ${{ matrix.ref }}
+      - run: sudo xcode-select -s /Applications/Xcode_26.2.app
+      - name: Build and install on the simulator, launch, and ask what the system knows of the widgets
+        run: |
+          set -x
+          UDID=$(xcrun simctl list devices available | grep "iPhone 17 Pro (" | head -1 | grep -oE '[0-9A-F-]{36}')
+          xcrun simctl boot "$UDID" || true; xcrun simctl bootstatus "$UDID" -b
+          xcodebuild build -project Lull.xcodeproj -scheme Lull -destination "id=$UDID" -derivedDataPath build/dd -quiet 2>&1 | tail -20
+          APP=$(ls -d build/dd/Build/Products/Debug-iphonesimulator/Lull.app)
+          ls "$APP/PlugIns" "$APP/Watch" 2>&1
+          codesign -d --entitlements :- "$APP/PlugIns/LullWidgets.appex" 2>&1 | head -30
+          plutil -p "$APP/PlugIns/LullWidgets.appex/Info.plist" | head -30
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch "$UDID" com.rohankanjani.lull
+          sleep 25
+          echo "=== pluginkit"
+          xcrun simctl spawn "$UDID" pluginkit -mAvvv -p com.apple.widgetkit-extension 2>&1 | head -40
+          echo "=== logs mentioning LullWidgets"
+          xcrun simctl spawn "$UDID" log show --last 10m --style compact --predicate 'eventMessage CONTAINS[c] "LullWidgets" OR eventMessage CONTAINS[c] "com.rohankanjani.lull.widgets"' 2>&1 | tail -80
+          echo "=== crash reports"
+          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i lull || echo none
+          for f in $(ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i lull); do head -60 ~/Library/Logs/DiagnosticReports/$f; done
+          echo "=== run the extension's binary metadata"
+          otool -L "$APP/PlugIns/LullWidgets.appex/LullWidgets" | head -30
