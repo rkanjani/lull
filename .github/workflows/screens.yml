@@ -18,9 +18,8 @@ jobs:
         id: sim
         run: |
           UDID=$(xcrun simctl list devices available | grep "iPhone 17 Pro (" | head -1 | grep -oE '[0-9A-F-]{36}')
-          xcrun simctl shutdown "$UDID" || true
-          xcrun simctl erase "$UDID"
-          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b
+          # Not erased: on an erased simulator neither the widget gallery nor ActivityKit saw Lull's widget extension.
+          xcrun simctl boot "$UDID" || true; xcrun simctl bootstatus "$UDID" -b
           xcrun simctl status_bar "$UDID" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
           echo "udid=$UDID" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/shots"

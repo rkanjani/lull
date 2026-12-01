@@ -26,17 +26,19 @@ final class LiveActivityShots: XCTestCase {
     }
 
     func testLiveActivity() throws {
-        app.launchArguments = ["-demoHistory", "-demoElapsedMinutes", "200"]
+        // Launched as LiveActivityTests launches it, and a night started fresh, as that test does.
         app.launch()
         app.tabBars.buttons["Schedule"].tap()
-        if !app.buttons["End Night"].waitForExistence(timeout: 3) {
-            let start = app.buttons["Start Night"]
-            XCTAssertTrue(start.waitForExistence(timeout: 10))
-            expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: start)
-            waitForExpectations(timeout: 15)
-            start.tap()
-            XCTAssertTrue(app.buttons["End Night"].waitForExistence(timeout: 10))
+        if app.buttons["End Night"].waitForExistence(timeout: 3) {
+            app.buttons["End Night"].tap()
+            sleep(3)
         }
+        let start = app.buttons["Start Night"]
+        XCTAssertTrue(start.waitForExistence(timeout: 10))
+        expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: start)
+        waitForExpectations(timeout: 15)
+        start.tap()
+        XCTAssertTrue(app.buttons["End Night"].waitForExistence(timeout: 10))
         sleep(2)
         try capture("ios-07-app-night-running")
 
