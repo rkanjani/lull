@@ -253,6 +253,16 @@ final class HomeScreenWidgetTests: XCTestCase {
         sleep(2)
     }
 
+    // TEMPORARY (scratch branch only): a picture of the screen, and its tree, where a step fails.
+    override func record(_ issue: XCTIssue) {
+        if let folder {
+            let name = "ios-FAIL-\(self.name.replacingOccurrences(of: " ", with: "_").filter { $0.isLetter || $0.isNumber || $0 == "_" })"
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: folder.appendingPathComponent("\(name).png"))
+            try? springboard.debugDescription.write(to: folder.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
+        }
+        super.record(issue)
+    }
+
     private func capture(_ name: String) throws {
         try XCUIScreen.main.screenshot().pngRepresentation.write(to: folder.appendingPathComponent("\(name).png"))
         try springboard.debugDescription.write(to: folder.appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)

@@ -77,7 +77,7 @@ class FeatureShots {
     @Test
     fun captureFeatures() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("featureShots") == "true")
-        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        attempt("grant") { instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS) }
         val scenario = launchLull(ephemeral = false, demoElapsedMinutes = 200, demoHistory = true)
         try {
             attempt("android-04-live-update") {

@@ -38,7 +38,7 @@ jobs:
         if: always()
         run: |
           cd "$RUNNER_TEMP/shots"
-          for f in *.png; do case "$f" in ios-*) ;; *) mv "$f" "ios-$f" ;; esac; done
+          for f in *.png *.txt; do [ -e "$f" ] || continue; case "$f" in ios-*) ;; *) mv "$f" "ios-$f" ;; esac; done
           git init -q -b out . && git add -A
           git -c user.name=ci -c user.email=ci@example.invalid commit -qm "iOS feature screenshots"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" out:claude/screens-ios-out
@@ -63,7 +63,7 @@ jobs:
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 36
-          target: google_apis_playstore
+          target: google_apis
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
