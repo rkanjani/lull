@@ -17,9 +17,17 @@ struct RootView: View {
         }
         // Widgets open the tab they show; controls and Shortcuts send commands.
         .onOpenURL { url in
+            // A link can name its BedJet: each side of the bed in the Live Activity opens its own. Android's Live Update
+            // opens the first, since a notification can't link each side's line.
+            if let id = LullTab.bedJet(in: url) { model.select(id) }
             if let tab = LullTab(url: url) { selectedTab = tab }
         }
-        .onAppear { AppCommands.handler = handle }
+        .onAppear {
+            AppCommands.handler = handle
+            // Lull started off screen (prewarmed, or woken by the watch) and is now first shown already active, which
+            // onChange never sees.
+            if scenePhase == .active { model.appBecameActive() }
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background: model.appMovedToBackground()
@@ -80,11 +88,12 @@ struct RootView: View {
         switch command {
         case let .show(tab):
             selectedTab = tab
-        case .startNight:
+        case let .remote(preset, id):
+            selectedTab = .remote
+            Task { await model.applyQuickRemote(preset, to: id) }
+        case let .startNight(id):
             selectedTab = .schedule
-            // A night already under way, from this phone or another, is left running and shown.
-            guard let bedJet = model.bedJet, bedJet.run == nil, bedJet.runningElsewhereStep == nil, !bedJet.isBusy else { return }
-            Task { await bedJet.startTonight() }
+            Task { await model.startNight(on: id) }
         }
     }
 }

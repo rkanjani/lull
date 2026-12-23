@@ -65,7 +65,7 @@ final class BedJet: Identifiable {
     private(set) var linkState: LinkState = .searching
     private(set) var status: DeviceStatus?
     /// When `status` arrived. It is kept while another phone has the BedJet or Lull is off screen, so it ages.
-    private var statusReceivedAt: Date?
+    private(set) var statusReceivedAt: Date?
     /// The BedJet's own settings from its latest full report: light ring, beeps, a running program. A report's
     /// second half arrives separately, and not at all for a moment after reconnecting, so this keeps the last one
     /// rather than letting what's shown from it flicker away.
@@ -90,7 +90,8 @@ final class BedJet: Identifiable {
     private(set) var isSlowToFind = false
     private(set) var isBusy = false
     /// A schedule is being written to the BedJet, which takes several steps.
-    private(set) var isSavingSchedule = false
+    /// Its Live Activity holds still while this is set, and moves on to the night as soon as it clears.
+    private(set) var isSavingSchedule = false { didSet { app?.publishLiveActivities() } }
     /// Set when every slot on the BedJet is taken and the user has to pick one to reuse.
     var needsSlotChoice = false
     /// The BedJet using its Wi-Fi because Lull asked, and how that went. One at a time.
@@ -130,6 +131,10 @@ final class BedJet: Identifiable {
     private var restartsToInstall = false
     /// The connection the BedJet began installing firmware on, which ends with its restart.
     private var installBeganOn = Date.distantPast
+    /// When this phone last turned the BedJet off, to tell a report sent just before that from one sent after.
+    private var turnedOffAt: Date?
+    /// How long after Off a report saying the BedJet is still running is taken to have been sent before it.
+    static var staleReportWindow: TimeInterval = 2
 
     var saved: SavedBedJet {
         SavedBedJet(id: id, unit: unit, name: name, nickname: nickname, generation: knownGeneration, tonightID: tonightID, run: run, slot: slot,
@@ -176,8 +181,9 @@ final class BedJet: Identifiable {
     // MARK: Connection
 
     /// Starts talking to the BedJet. Only the one on screen asks another phone to hand it over;
-    /// the rest connect whenever they are free.
-    func connect(asking: Bool) {
+    /// the rest connect whenever they are free. Off screen (`resuming: false`) the link is only set up, to start once
+    /// Lull comes on screen or an errand from the watch needs it.
+    func connect(asking: Bool, resuming: Bool = true) {
         link?.stop()
         status = nil
         settings = nil
@@ -197,7 +203,7 @@ final class BedJet: Identifiable {
         self.link = link
         linkState = link.state
         lastRefresh = .distantPast
-        resume(asking: asking)
+        if resuming { resume(asking: asking) }
     }
 
     /// The BedJet talks to one phone at a time, so it is released whenever Lull leaves the screen.
@@ -211,11 +217,7 @@ final class BedJet: Identifiable {
     }
 
     func resume(asking: Bool) {
-        if !asking, let ble = link as? BLELink {
-            ble.listen()
-        } else {
-            link?.start()
-        }
+        if asking { link?.start() } else { link?.listen() }
         restartSearchTimer()
     }
 
@@ -224,6 +226,23 @@ final class BedJet: Identifiable {
         searchTimer = nil
         isSlowToFind = false
         timeSearch()
+    }
+
+    /// Whether the BedJet has reported everything it does since `date`, both halves of its report, so what it's doing
+    /// now is known rather than what Lull last saw.
+    func hasReported(since date: Date) -> Bool {
+        guard let statusReceivedAt, statusReceivedAt >= date else { return false }
+        return status?.extra != nil
+    }
+
+    /// Waits for the BedJet to say what it's doing, so an errand from the watch acts on that. Gives up after `timeout`,
+    /// leaving the errand's own commands to say what's wrong, or as soon as the errand is cancelled.
+    func awaitReport(since date: Date, timeout: TimeInterval = 10) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        // A cancelled sleep returns at once, so without the check a cancelled wait would spin until the deadline.
+        while Date() < deadline, !hasReported(since: date), !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 
     /// Counts how long Lull has been looking, across searching and connecting, but not while
@@ -284,12 +303,18 @@ final class BedJet: Identifiable {
     }
 
     private func statusChanged(_ status: DeviceStatus) {
+        // The BedJet reports every second, so a report it sent just before it took Off can arrive just after. Shown, it
+        // would put the air back on outside Lull, where it stays if Lull lets go of the BedJet before the next report.
+        if let turnedOffAt, status.isRunning, Date().timeIntervalSince(turnedOffAt) < Self.staleReportWindow { return }
+        turnedOffAt = nil
         self.status = status
         statusReceivedAt = Date()
         if let extra = status.extra { settings = extra }
         observe(status)
         noticeWiFiPhase(status)
         noticeUpdate(status)
+        app?.publishLiveActivities()
+        app?.publishWidgets()
         guard let run else { return }
         let settled = Date().timeIntervalSince(run.startedAt) > 15
         let programStopped = status.mode == .standby && status.extra?.programStep == 0
@@ -342,7 +367,11 @@ final class BedJet: Identifiable {
                 slot = free
                 self.slot = slot
             }
+            // A command in flight finishes even once it's cancelled, so what comes after it is checked for: an errand
+            // iOS ran out of background time for, which may only carry on hours later, writes nothing more.
+            try Task.checkCancellation()
             try await link.store(schedule.program, slot: slot)
+            try Task.checkCancellation()
             try await link.startProgram(slot: slot)
             try await self.confirmStarted()
             self.run = ActiveRun(schedule: schedule, startedAt: Date())
@@ -402,6 +431,10 @@ final class BedJet: Identifiable {
             // Until the new mode is given its own run, a fan or temperature change leaves the timer alone.
             self.forgetRemoteTimer()
             try await link.setMode(mode)
+            // The BedJet only says it's off in its next report, and Lull may have let go of it by then, leaving it shown
+            // as running outside Lull. The BedJet took the command, so it is off already; setting `run` publishes it.
+            if mode == .standby { self.status?.mode = .standby }
+            self.turnedOffAt = mode == .standby ? Date() : nil
             self.run = nil
             if let endingSchedule { self.record(.scheduleEnded(name: endingSchedule, ending: .byYou)) }
             if mode != .standby { try await self.extendRuntime(entering: mode, askedAt: asked) }
@@ -544,14 +577,16 @@ final class BedJet: Identifiable {
             try await takeControl()
             try await work()
         } catch is CancellationError {
-            // A newer slider move replaced this one; nothing went wrong.
+            // A newer slider move replaced this one, or the errand it was for ran out of time; nothing went wrong.
         } catch {
             app?.report(error.localizedDescription, from: self)
         }
     }
 
-    /// Using a control while another phone has the BedJet asks that phone to hand it over first.
+    /// Using a control while another phone has the BedJet asks that phone to hand it over first. A cancelled command,
+    /// such as the next step of an errand that ran out of time, sends nothing and asks for nothing.
     private func takeControl() async throws {
+        try Task.checkCancellation()
         guard let link, link.state != .ready else { return }
         let wasElsewhere = link.state == .yielded
         link.requestControl()
@@ -742,6 +777,54 @@ final class BedJet: Identifiable {
         let file = URL.documentsDirectory.appending(path: "connections.txt")
         let existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
         try? (existing + Date().formatted(date: .omitted, time: .standard) + " " + line).write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: From outside the app
+
+    /// How long a widget, control or Siri waits for the BedJet to connect by itself before leaving it to the person.
+    static var freeWait: TimeInterval = 15
+
+    /// Sets the BedJet to a Quick Remote button's preset, as choosing its mode, temperature, fan and time on the
+    /// Remote would. Only if it's free (`reachesIfFree`); otherwise Lull, open on the Remote, leaves it to the person.
+    func applyPreset(_ preset: RemotePreset) async {
+        // A widget can be set to anything, and Lull may have been opened by something else claiming to be one.
+        let preset = preset.clamped
+        guard await reachesIfFree() else { return }
+        // The Remote never offers a mode this kind of BedJet lacks, so a button set up for another kind does nothing.
+        // Known for certain now that it's connected.
+        guard preset.mode == .standby || generation.supports(preset.mode) else { return }
+        // Like choosing the mode on the Remote: a schedule this phone started on this BedJet ends.
+        await setMode(preset.mode)
+        guard preset.mode != .standby else { return }
+        // Each step only while the BedJet is still this phone's: one handed to another phone meanwhile isn't asked back.
+        if adjustsTemperature(preset.mode), isConnected { await setTemperature(preset.temperature) }
+        if preset.mode.usesFan, isConnected { await setFan(percent: preset.fanPercent) }
+        // Last: the mode, temperature and fan each stretch the timer to the longest the BedJet allows.
+        if isConnected { await setRuntime(minutes: preset.minutes) }
+    }
+
+    /// Starts tonight from outside the app, only if the BedJet is free (`reachesIfFree`). A night already under way,
+    /// from this phone or another, is left running and shown.
+    func startTonightIfFree() async {
+        guard run == nil, await reachesIfFree(), run == nil else { return }
+        await startTonight()
+    }
+
+    /// Whether a widget, control or Siri may set the BedJet. A tap on one is easily made by accident, on what the
+    /// widget last showed, perhaps hours ago, so it never asks another phone to hand the BedJet over, as a control in
+    /// Lull does: it waits for the BedJet to connect by itself and say what it's doing. One another phone has, or
+    /// running a schedule another phone started, is left as it is, shown in Lull for the person to decide.
+    private func reachesIfFree() async -> Bool {
+        let deadline = Date().addingTimeInterval(Self.freeWait)
+        while Date() < deadline, !Task.isCancelled {
+            guard linkState != .yielded else { return false }
+            // Only a report from this connection says what the BedJet is doing now.
+            if isConnected, let statusReceivedAt, statusReceivedAt > connectedAt {
+                return !isBusy && runningElsewhereStep == nil
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
     }
 
     // MARK: History

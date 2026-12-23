@@ -1,8 +1,11 @@
 package com.rohankanjani.lull
 
+import android.content.Context
+import android.text.format.DateFormat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.rohankanjani.lull.bedjetkit.Generation
 import com.rohankanjani.lull.bedjetkit.Limits
 import com.rohankanjani.lull.bedjetkit.Mode
 import com.rohankanjani.lull.bedjetkit.ProgramStep
@@ -127,6 +130,10 @@ data class ActiveRun(val schedule: Schedule, val startedAt: Long) {
     }
 }
 
+/** What this phase is set to on a kind of BedJet, such as "75° · Fan 40%", worded like the schedule editor. */
+fun Phase.setting(on: Generation, fahrenheit: Boolean): String =
+    Format.setting(mode, temperature.takeIf { on.adjustsTemperature(mode) }, fanPercent, fahrenheit)
+
 /** Modes a phase can use, in the order the editor offers them. */
 val phaseModes = listOf(Mode.COOL, Mode.HEAT, Mode.EXTENDED_HEAT, Mode.TURBO, Mode.DRY, Mode.WAIT)
 val remoteModes = listOf(Mode.COOL, Mode.HEAT, Mode.EXTENDED_HEAT, Mode.TURBO, Mode.DRY)
@@ -171,8 +178,16 @@ val Mode.maxMinutes: Int
     }
 
 object Format {
-    /** Follows the phone's 12/24-hour setting; the activity updates it whenever Lull comes on screen. */
+    /** Follows the phone's or watch's 12/24-hour setting, as [followClockSetting] last read it. */
     var use24Hour by mutableStateOf(false)
+
+    /**
+     * Reads the 12/24-hour setting. iOS formats times by the system's setting itself; here each place that draws times
+     * reads it first: Lull as it starts and comes on screen, and the watch app, its tile and its complication.
+     */
+    fun followClockSetting(context: Context) {
+        use24Hour = DateFormat.is24HourFormat(context)
+    }
 
     fun clock(minuteOfDay: Int): String {
         val minute = ((minuteOfDay % 1440) + 1440) % 1440
@@ -208,6 +223,18 @@ object Format {
     fun degrees(halfCelsius: Int, fahrenheit: Boolean): Int {
         val celsius = halfCelsius / 2.0
         return (if (fahrenheit) celsius * 9 / 5 + 32 else celsius).roundHalfAwayFromZero()
+    }
+
+    /**
+     * What a phase or the Remote is set to, such as "75° · Fan 40%", worded like the schedule editor. The temperature
+     * is null for modes that don't let you set it.
+     */
+    fun setting(mode: Mode, temperature: Int?, fanPercent: Int, fahrenheit: Boolean): String {
+        val parts = buildList {
+            if (temperature != null) add("${degrees(temperature, fahrenheit)}°")
+            if (mode.usesFan) add("Fan $fanPercent%")
+        }
+        return parts.ifEmpty { listOf("Air off") }.joinToString(" · ")
     }
 
     fun halfCelsius(fromDegrees: Int, fahrenheit: Boolean): Int {

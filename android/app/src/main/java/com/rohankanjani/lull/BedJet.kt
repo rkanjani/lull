@@ -107,7 +107,7 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
     var linkState by mutableStateOf(LinkState.SEARCHING); private set
     var status by mutableStateOf<DeviceStatus?>(null); private set
     /** When [status] arrived. It is kept while another phone has the BedJet or Lull is off screen, so it ages. */
-    private var statusReceivedAt: Long? = null
+    var statusReceivedAt: Long? = null; private set
     /**
      * The BedJet's own settings from its latest full report: light ring, beeps, a running program. A report's
      * second half arrives separately, and not at all for a moment after reconnecting, so this keeps the last one
@@ -144,8 +144,14 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
     /** Set once Lull has looked for the BedJet for a while without reaching it, to suggest what to check. */
     var isSlowToFind by mutableStateOf(false); private set
     var isBusy by mutableStateOf(false); private set
-    /** A schedule is being written to the BedJet, which takes several steps. */
-    var isSavingSchedule by mutableStateOf(false); private set
+    private var writingSchedule by mutableStateOf(false)
+    /**
+     * A schedule is being written to the BedJet, which takes several steps. Its Live Update holds still while this is
+     * set, and moves on to the night as soon as it clears.
+     */
+    var isSavingSchedule: Boolean
+        get() = writingSchedule
+        private set(value) { writingSchedule = value; app.publishLiveNotifications() }
     /** Set when every slot on the BedJet is taken and the user has to pick one to reuse. */
     var needsSlotChoice by mutableStateOf(false)
     /** The BedJet using its Wi-Fi because Lull asked, and how that went. One at a time. */
@@ -196,6 +202,8 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
     private var restartsToInstall by mutableStateOf(false)
     /** The connection the BedJet began installing firmware on, which ends with its restart. */
     private var installBeganOn = 0L
+    /** When this phone last turned the BedJet off, to tell a report sent just before that from one sent after. */
+    private var turnedOffAt: Long? = null
 
     val saved: SavedBedJet
         get() = SavedBedJet(id, unit, name, nickname, knownGeneration, tonightID, run, slot, longestEnds, timerEnds, wifiNetwork)
@@ -232,7 +240,7 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
      * Starts talking to the BedJet. Only the one on screen asks another phone to hand it over;
      * the rest connect whenever they are free.
      */
-    fun connect(asking: Boolean) {
+    fun connect(asking: Boolean, resuming: Boolean = true) {
         link?.apply {
             onStateChange = null
             onStatus = null
@@ -252,7 +260,7 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
         this.link = link
         linkState = link.state
         lastRefresh = 0
-        resume(asking)
+        if (resuming) resume(asking)
     }
 
     /**
@@ -268,9 +276,26 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
     }
 
     fun resume(asking: Boolean) {
-        val ble = link as? BleLink
-        if (!asking && ble != null) ble.listen() else link?.start()
+        if (asking) link?.start() else link?.listen()
         restartSearchTimer()
+    }
+
+    /**
+     * Whether the BedJet has reported everything it does since [since], both halves of its report, so what it's doing
+     * now is known rather than what Lull last saw.
+     */
+    fun hasReported(since: Long): Boolean {
+        val at = statusReceivedAt ?: return false
+        return at >= since && status?.extra != null
+    }
+
+    /**
+     * Waits for the BedJet to say what it's doing, so an errand from the watch acts on that. Gives up after [timeout],
+     * leaving the errand's own commands to say what's wrong.
+     */
+    suspend fun awaitReport(since: Long, timeout: Long = 10_000) {
+        val deadline = System.currentTimeMillis() + timeout
+        while (System.currentTimeMillis() < deadline && !hasReported(since)) delay(100)
     }
 
     private fun restartSearchTimer() {
@@ -342,12 +367,19 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
     }
 
     private fun statusChanged(status: DeviceStatus) {
+        // The BedJet reports every second, so a report it sent just before it took Off can arrive just after. Shown, it
+        // would put the air back on outside Lull, where it stays if Lull lets go of the BedJet before the next report.
+        val turnedOffAt = turnedOffAt
+        if (turnedOffAt != null && status.isRunning && System.currentTimeMillis() - turnedOffAt < staleReportWindow) return
+        this.turnedOffAt = null
         this.status = status
         statusReceivedAt = System.currentTimeMillis()
         status.extra?.let { settings = it }
         observe(status)
         noticeWiFiPhase(status)
         noticeUpdate(status)
+        app.publishLiveNotifications()
+        app.publishWidgets()
         val run = run ?: return
         val now = System.currentTimeMillis()
         val settled = now - run.startedAt > 15_000
@@ -473,6 +505,10 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
             // Until the new mode is given its own run, a fan or temperature change leaves the timer alone.
             forgetRemoteTimer()
             link.setMode(mode)
+            // The BedJet only says it's off in its next report, and Lull may have let go of it by then, leaving it shown
+            // as running outside Lull. The BedJet took the command, so it is off already; setting `run` publishes it.
+            if (mode == Mode.STANDBY) status = status?.copy(mode = Mode.STANDBY)
+            turnedOffAt = if (mode == Mode.STANDBY) System.currentTimeMillis() else null
             run = null
             if (endingSchedule != null) record(HistoryEntry.Event.ScheduleEnded(endingSchedule, HistoryEntry.Ending.ByYou))
             if (mode != Mode.STANDBY) extendRuntime(entering = mode, asked = asked)
@@ -623,7 +659,7 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
             takeControl()
             work()
         } catch (error: CancellationException) {
-            // A newer slider move replaced this one; nothing went wrong.
+            // A newer slider move replaced this one, or the errand it was for ran out of time; nothing went wrong.
             throw error
         } catch (error: Exception) {
             app.report(error.message ?: BedJetError.BadResponse.message.orEmpty(), from = this)
@@ -853,7 +889,59 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
             if (timing.knownUnit) "known unit" else "scanned", name ?: "unnamed",
         )
         val stamp = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
-        File(app.getApplication<android.app.Application>().filesDir, "connections.txt").appendText("$stamp $line")
+        File(app.application.filesDir, "connections.txt").appendText("$stamp $line")
+    }
+
+    // From outside the app
+
+    /**
+     * Sets the BedJet to a Quick Remote button's preset, as choosing its mode, temperature, fan and time on the
+     * Remote would. Only if it's free ([reachesIfFree]); otherwise Lull, open on the Remote, leaves it to the person.
+     */
+    suspend fun applyPreset(preset: RemotePreset) {
+        // A widget can be set to anything, and Lull may have been opened by something else claiming to be one.
+        val clamped = preset.clamped
+        if (!reachesIfFree()) return
+        // The Remote never offers a mode this kind of BedJet lacks, so a button set up for another kind does nothing.
+        // Known for certain now that it's connected.
+        if (clamped.mode != Mode.STANDBY && !generation.supports(clamped.mode)) return
+        // Like choosing the mode on the Remote: a schedule this phone started on this BedJet ends.
+        setMode(clamped.mode)
+        if (clamped.mode == Mode.STANDBY) return
+        // Each step only while the BedJet is still this phone's: one handed to another phone meanwhile isn't asked back.
+        if (adjustsTemperature(clamped.mode) && isConnected) setTemperature(clamped.temperature)
+        if (clamped.mode.usesFan && isConnected) setFan(clamped.fanPercent)
+        // Last: the mode, temperature and fan each stretch the timer to the longest the BedJet allows.
+        if (isConnected) setRuntime(clamped.minutes)
+    }
+
+    /**
+     * Starts tonight from outside the app, only if the BedJet is free ([reachesIfFree]). A night already under way,
+     * from this phone or another, is left running and shown.
+     */
+    suspend fun startTonightIfFree() {
+        if (run != null || !reachesIfFree() || run != null) return
+        startTonight()
+    }
+
+    /**
+     * Whether a widget, tile or shortcut may set the BedJet. A tap on one is easily made by accident, on what the
+     * widget last showed, perhaps hours ago, so it never asks another phone to hand the BedJet over, as a control in
+     * Lull does: it waits for the BedJet to connect by itself and say what it's doing. One another phone has, or
+     * running a schedule another phone started, is left as it is, shown in Lull for the person to decide.
+     */
+    private suspend fun reachesIfFree(): Boolean {
+        val deadline = System.currentTimeMillis() + freeWait
+        while (System.currentTimeMillis() < deadline) {
+            if (linkState == LinkState.YIELDED) return false
+            // Only a report from this connection says what the BedJet is doing now.
+            val statusReceivedAt = statusReceivedAt
+            if (isConnected && statusReceivedAt != null && statusReceivedAt > connectedAt) {
+                return !isBusy && runningElsewhereStep == null
+            }
+            delay(50)
+        }
+        return false
     }
 
     // History
@@ -1006,4 +1094,11 @@ class BedJet(saved: SavedBedJet, val isDemo: Boolean, private val app: AppModel)
 
     val spokenConnectionLabel: String
         get() = if (linkState == LinkState.YIELDED && !isSlowToFind) "in use on another phone" else connectionLabel
+
+    companion object {
+        /** How long after Off a report saying the BedJet is still running is taken to have been sent before it. */
+        var staleReportWindow = 2_000L
+        /** How long a widget, tile or shortcut waits for the BedJet to connect by itself before leaving it to the person. */
+        var freeWait = 15_000L
+    }
 }

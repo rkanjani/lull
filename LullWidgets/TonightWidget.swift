@@ -3,41 +3,13 @@ import BedJetKit
 import SwiftUI
 import WidgetKit
 
-struct NightEntry: TimelineEntry {
-    let date: Date
-    let snapshot: WidgetSnapshot
-}
-
-/// Reads what the app last saved and lays out the night ahead of time: the BedJet keeps to its schedule by the
-/// clock, so every phase change can be drawn without waking the app.
-struct NightProvider: TimelineProvider {
-    var preview = WidgetSnapshot.preview()
-
-    func placeholder(in context: Context) -> NightEntry {
-        NightEntry(date: Date(), snapshot: preview)
-    }
-
-    func getSnapshot(in context: Context, completion: @escaping (NightEntry) -> Void) {
-        completion(NightEntry(date: Date(), snapshot: context.isPreview ? preview : WidgetSnapshot.load() ?? WidgetSnapshot()))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<NightEntry>) -> Void) {
-        let snapshot = WidgetSnapshot.load() ?? WidgetSnapshot()
-        let now = Date()
-        let entries = snapshot.redraws(from: now).map { NightEntry(date: $0, snapshot: snapshot) }
-        // The app redraws the widgets whenever what they show changes. Last night also moves on at midnight.
-        let midnight = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now)) ?? now
-        completion(Timeline(entries: entries, policy: .after(max(midnight, entries.last?.date ?? now))))
-    }
-}
-
 struct TonightWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "Tonight", provider: NightProvider()) { entry in
+        AppIntentConfiguration(kind: "Tonight", intent: BedJetConfiguration.self, provider: NightProvider()) { entry in
             TonightView(entry: entry)
         }
         .configurationDisplayName("Tonight")
-        .description("Tonight's schedule, and where the night is up to once it's running.")
+        .description("Tonight's schedule, where the night is up to once it's running, and the Remote's timer. Made for StandBy too.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 }
@@ -46,21 +18,33 @@ struct TonightView: View {
     let entry: NightEntry
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.showsWidgetContainerBackground) private var showsBackground
 
     private var snapshot: WidgetSnapshot { entry.snapshot }
     private var now: Date { entry.date }
+    /// The BedJet the widget is set to, and what it's doing.
+    private var bedJet: WidgetBedJet? { snapshot.bedJet(nil) }
+    private var live: LiveStatus? { bedJet?.live(at: now) }
 
     var body: some View {
         Group {
-            if let run = snapshot.run(at: now) {
+            if family.isAccessory {
+                TonightAccessory(snapshot: snapshot, now: now)
+            } else if !showsBackground, let bedJet {
+                // StandBy: no card behind it, and read from across the room.
+                BedJetSummary(bedJet: bedJet, snapshot: snapshot, now: now, isStandBy: true)
+            } else if let run = snapshot.run(at: now) {
                 running(run)
+            } else if case .air? = live, let bedJet {
+                // Air from the Remote, with its timer. The Lock Screen keeps to the night.
+                BedJetSummary(bedJet: bedJet, snapshot: snapshot, now: now, isMedium: family != .systemSmall)
             } else if let schedule = snapshot.tonight {
                 planned(schedule)
             } else {
                 empty
             }
         }
-        .widgetURL(LullTab.schedule.url)
+        .widgetURL(snapshot.link(to: family.isAccessory ? .schedule : live?.tab ?? .schedule))
         // Lull is always dark, whatever the Home Screen's appearance; Lock Screen widgets take the system's.
         .environment(\.colorScheme, family.isAccessory ? colorScheme : .dark)
         .containerBackground(for: .widget) {
@@ -77,37 +61,19 @@ struct TonightView: View {
         let minutesLeft = current?.minutesLeft ?? 0
         let progress = run.progress(at: now)
         let wake = run.endsAt.formatted(date: .omitted, time: .shortened)
-        let spoken = [
+        let spoken = snapshot.spoken([
             run.schedule.name,
             current.map { "phase \($0.index + 1) of \(run.schedule.phases.count)" },
             current.map { "\($0.phase.mode.activity), \(Format.spokenDuration($0.minutesLeft)) left" },
             "ends at \(wake)",
-        ].compactMap { $0 }.joined(separator: ", ")
+        ].compactMap { $0 }.joined(separator: ", "))
 
         switch family {
-        case .accessoryCircular:
-            Gauge(value: progress) {
-                Image(systemName: "moon.fill")
-            } currentValueLabel: {
-                Image(systemName: mode.symbol).font(.system(size: 16, weight: .semibold))
-            }
-            .gaugeStyle(.accessoryCircularCapacity)
-            .accessibilityLabel(spoken)
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 1) {
-                Text(run.schedule.name).font(.headline).widgetAccentable()
-                // The mode shows as its symbol; there's no room for its name beside the time.
-                Label("\(Format.shortDuration(minutesLeft)) left", systemImage: mode.symbol)
-                Text("Ends \(wake)").foregroundStyle(.secondary)
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(spoken)
-        case .accessoryInline:
-            Label("\(mode.activity) · ends \(wake)", systemImage: mode.symbol)
         case .systemSmall:
             VStack(alignment: .leading, spacing: 0) {
+                if let name = snapshot.headingName {
+                    WidgetEyebrow(name).padding(.bottom, 3)
+                }
                 ModeLabel(mode: mode)
                 Text(run.schedule.name)
                     .font(.system(size: 17, weight: .semibold))
@@ -133,7 +99,8 @@ struct TonightView: View {
             .accessibilityLabel(spoken)
         default:
             VStack(alignment: .leading, spacing: 10) {
-                header(eyebrow: current.map { "Phase \($0.index + 1) of \(run.schedule.phases.count)" } ?? "Finishing", title: run.schedule.name) {
+                header(eyebrow: snapshot.headed(current.map { "Phase \($0.index + 1) of \(run.schedule.phases.count)" } ?? "Finishing"),
+                       title: run.schedule.name) {
                     VStack(alignment: .trailing, spacing: 3) {
                         ModeLabel(mode: mode)
                         Text("\(Format.duration(minutesLeft)) left")
@@ -160,36 +127,14 @@ struct TonightView: View {
 
     @ViewBuilder
     private func planned(_ schedule: Schedule) -> some View {
-        let spoken = "Tonight, \(schedule.name), \(schedule.spokenSummary)"
+        let spoken = snapshot.spoken("Tonight, \(schedule.name), \(schedule.spokenSummary)")
         switch family {
-        case .accessoryCircular:
-            ZStack {
-                AccessoryWidgetBackground()
-                VStack(spacing: 1) {
-                    Image(systemName: "moon.stars.fill").font(.system(size: 15, weight: .semibold))
-                    Text(Format.shortDuration(schedule.totalMinutes))
-                        .font(.system(size: 11, weight: .semibold))
-                        .minimumScaleFactor(0.7)
-                }
-                .padding(4)
-            }
-            .widgetAccentable()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(spoken)
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 1) {
-                Label("Tonight", systemImage: "moon.stars.fill").font(.caption).foregroundStyle(.secondary)
-                Text(schedule.name).font(.headline).widgetAccentable()
-                Text(schedule.summary)
-            }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(spoken)
-        case .accessoryInline:
-            Label("Tonight: \(schedule.name)", systemImage: "moon.stars.fill")
         case .systemSmall:
             VStack(alignment: .leading, spacing: 0) {
+                // Stacked: a name and "Tonight" don't fit across a small widget together.
+                if let name = snapshot.headingName {
+                    WidgetEyebrow(name).padding(.bottom, 3)
+                }
                 WidgetEyebrow("Tonight")
                 Text(schedule.name)
                     .font(.system(size: 17, weight: .semibold))
@@ -214,8 +159,9 @@ struct TonightView: View {
             .accessibilityLabel(spoken)
         default:
             VStack(alignment: .leading, spacing: 10) {
-                header(eyebrow: "Tonight", title: schedule.name) {
-                    Button(intent: StartNightIntent()) {
+                header(eyebrow: snapshot.headed("Tonight"), title: schedule.name) {
+                    // Started on the BedJet the widget shows, which may not be the one on screen in Lull.
+                    Button(intent: StartNightIntent(bedJet: snapshot.bedJet(nil).map(BedJetEntity.init))) {
                         Text("Start")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.black)
@@ -246,37 +192,19 @@ struct TonightView: View {
 
     // MARK: Empty
 
-    @ViewBuilder
     private var empty: some View {
-        switch family {
-        case .accessoryCircular:
-            ZStack {
-                AccessoryWidgetBackground()
-                Image(systemName: "moon.zzz.fill").font(.system(size: 18, weight: .semibold))
-            }
-            .accessibilityLabel("Lull, no schedule yet")
-        case .accessoryRectangular:
-            VStack(alignment: .leading) {
-                Text("Lull").font(.headline)
-                Text("No schedule yet")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        case .accessoryInline:
-            Label("No schedule yet", systemImage: "moon.zzz.fill")
-        default:
-            VStack(alignment: .leading, spacing: 6) {
-                Image(systemName: "moon.zzz.fill")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(Theme.secondary)
-                Spacer(minLength: 0)
-                Text("No schedule yet").font(.system(size: 17, weight: .semibold))
-                Text("Open Lull to plan how your night feels.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .accessibilityElement(children: .combine)
+        VStack(alignment: .leading, spacing: 6) {
+            Image(systemName: "moon.zzz.fill")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(Theme.secondary)
+            Spacer(minLength: 0)
+            Text("No schedule yet").font(.system(size: 17, weight: .semibold))
+            Text("Open Lull to plan how your night feels.")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.secondary)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: Parts
@@ -317,12 +245,6 @@ struct TonightView: View {
             }
         }
         .padding(.horizontal, -8)
-    }
-}
-
-extension WidgetFamily {
-    var isAccessory: Bool {
-        self == .accessoryCircular || self == .accessoryRectangular || self == .accessoryInline
     }
 }
 
