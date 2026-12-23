@@ -8,5 +8,8 @@ struct LullWidgetsBundle: WidgetBundle {
         LastNightWidget()
         StartNightControl()
         RemoteControl()
+        BedJetLiveActivity()
+        BothSidesWidget()
+        QuickRemoteWidget()
     }
 }

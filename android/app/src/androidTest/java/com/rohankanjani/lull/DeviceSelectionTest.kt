@@ -16,6 +16,7 @@ import com.rohankanjani.lull.bedjetkit.Mode
 import com.rohankanjani.lull.bedjetkit.NearbyBedJet
 import com.rohankanjani.lull.bedjetkit.ProgramStep
 import com.rohankanjani.lull.bedjetkit.StoredProgram
+import com.rohankanjani.lull.bedjetkit.startProgram
 import com.rohankanjani.lull.bedjetkit.takes
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -252,6 +253,134 @@ class DeviceSelectionTest {
         assertEquals(Mode.TURBO, first.status?.mode)
         assertEquals(before?.mode, last.status?.mode)
         assertEquals(guest.id, model.bedJet?.unit)
+    }
+
+    /**
+     * A real BedJet 3 sends each report in two halves, and right after reconnecting, such as after restarting to check
+     * for firmware, only the first half comes for a moment. Its settings stay shown meanwhile, so the sheet holds still.
+     */
+    @Test
+    fun settingsStayWhileAReportsSecondHalfIsLate() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("a full report") { bedJet.settings != null }
+        val settings = bedJet.settings
+        unit(mine.id).report(bedJet.status!!.copy(extra = null))
+        assertNull(bedJet.status?.extra)
+        assertEquals(settings, bedJet.settings)
+    }
+
+    /**
+     * A BedJet checking for firmware restarts partway through, by itself or for another phone, so nothing is sent
+     * meanwhile: not a command, not a night, not another check or network.
+     */
+    @Test
+    fun nothingIsSentWhileTheBedJetChecksForFirmware() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("a full report") { bedJet.settings != null }
+        val checking = bedJet.status!!.let { it.copy(extra = it.extra?.copy(wifiPhase = Codec.WiFiPhase.CHECKING)) }
+        unit(mine.id).report(checking)
+        assertFalse(bedJet.canControl)
+        assertFalse(bedJet.canUpdateFirmware)
+        assertFalse(bedJet.canJoinWiFi)
+
+        val sentBefore = unit(mine.id).sent.size
+        bedJet.setMode(Mode.HEAT)
+        bedJet.startTonight()
+        bedJet.updateFirmware()
+        assertEquals(sentBefore, unit(mine.id).sent.size)
+        assertNotNull(model.errorMessage)
+
+        // Done: the result stays in the report, and the BedJet is free again.
+        unit(mine.id).report(checking.copy(extra = checking.extra?.copy(wifiPhase = Codec.WiFiPhase.UP_TO_DATE)))
+        assertTrue(bedJet.canControl)
+        assertTrue(bedJet.canUpdateFirmware)
+    }
+
+    /** Restarting to install firmware lasts until the BedJet restarts. It may still say so once it's back. */
+    @Test
+    fun restartingToInstallOnlyHoldsUntilTheBedJetRestarts() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("a full report") { bedJet.settings != null }
+        val installing = bedJet.status!!.let { it.copy(extra = it.extra?.copy(wifiPhase = Codec.WiFiPhase.INSTALLING)) }
+        unit(mine.id).report(installing)
+        assertFalse(bedJet.canControl)
+
+        // Gone, so restarted: the same result showing afterwards is the one from before.
+        unit(mine.id).stop()
+        unit(mine.id).report(installing)
+        assertTrue(bedJet.canControl)
+    }
+
+    /**
+     * Like a real BedJet 3, the simulated one restarts to check, downloads the newer firmware it offered, then
+     * restarts into it. Lull holds on to it throughout, and says what it's on once it's back.
+     */
+    @Test
+    fun anOfferedUpdateIsInstalledAndSaidOnceBack() = onMain {
+        setups[mine.id] = { it.device.offerFirmwareUpdate() }
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("the offer") { bedJet.firmwarePrompt == BedJet.FirmwarePrompt.Available }
+        bedJet.deferFirmwareUpdate()
+        bedJet.updateFirmware(offered = true)
+        assertTrue(bedJet.expectsRestart)
+        assertFalse(bedJet.canControl)
+        assertNull(bedJet.firmwarePrompt)
+
+        waitUntil("the BedJet to be back on the new firmware", timeoutMillis = 30_000) { bedJet.firmware == "V1.21 (demo)" }
+        val prompt = bedJet.firmwarePrompt as? BedJet.FirmwarePrompt.Finished ?: return@onMain fail("How it went wasn't said")
+        assertEquals("V1.21 (demo)", prompt.activity.installed)
+        assertFalse(bedJet.expectsRestart)
+        assertTrue(bedJet.canControl)
+        assertEquals(1, unit(mine.id).sent.count { it == Codec.updateFirmware.toList() })
+        bedJet.dismissFirmwareResult()
+        assertNull(bedJet.firmwarePrompt)
+    }
+
+    /** Updating restarts the BedJet, so it waits for the air to be off and the night to be over. */
+    @Test
+    fun anUpdateWaitsForTheAirToBeOff() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("a report") { bedJet.status != null }
+        assertTrue(bedJet.canUpdateFirmware)
+        bedJet.setMode(Mode.HEAT)
+        waitUntil("the air to be on") { bedJet.status?.mode == Mode.HEAT }
+        assertFalse(bedJet.canUpdateFirmware)
+        bedJet.updateFirmware()
+        assertFalse(Codec.updateFirmware.toList() in unit(mine.id).sent)
+        bedJet.setMode(Mode.STANDBY)
+        waitUntil("the air to be off") { bedJet.status?.mode == Mode.STANDBY }
+        assertTrue(bedJet.canUpdateFirmware)
+    }
+
+    /**
+     * The BedJet's word that newer firmware is available is offered once and then waits in the sheet. Lull leaves
+     * it for the BedJet to clear, so other phones and the official app still see it.
+     */
+    @Test
+    fun anOfferedUpdateIsAskedAboutOnceAndLeftSet() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        waitUntil("a full report") { bedJet.settings != null }
+        val offered = bedJet.status!!.let { it.copy(extra = it.extra?.copy(notification = Codec.Notification.UPDATE_AVAILABLE)) }
+        unit(mine.id).report(offered)
+        assertTrue(bedJet.updateAvailable)
+        assertEquals(BedJet.FirmwarePrompt.Available, bedJet.firmwarePrompt)
+
+        bedJet.deferFirmwareUpdate()
+        assertNull(bedJet.firmwarePrompt)
+        assertTrue(bedJet.updateAvailable)
+        assertFalse(Codec.acknowledgeNotification.toList() in unit(mine.id).sent)
     }
 
     @Test
@@ -668,81 +797,178 @@ class DeviceSelectionTest {
         assertEquals(emptyList<List<Byte>>(), timerCommands(unit))
         assertAbout(675 * 60, remainingSeconds(unit))
     }
-}
 
-/**
- * A BedJet for tests. It speaks like the simulated one, but connects only when allowed, records every command,
- * can hold a command in flight, and keeps its state between connections like a real unit.
- */
-class FakeLink(name: String, private val scope: CoroutineScope) : BedJetLink {
-    var device: DemoLink = DemoLink(name, scope = scope)
-        set(value) {
-            field = value
-            attach()
+    // Turning off
+
+    @Test
+    fun turningOffStopsShowingTheBedJetBeforeItReports() = onMain {
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        bedJet.setMode(Mode.HEAT)
+        assertNotNull(LiveStatus.of(bedJet.run, bedJet.status, bedJet.statusReceivedAt, bedJet.generation))
+
+        // Lull lets go of the BedJet once it leaves the screen, which can be before the BedJet says it's off. It took
+        // the command, so it's no longer shown as running.
+        unit(mine.id).reports = false
+        bedJet.setMode(Mode.STANDBY)
+        assertEquals(Mode.STANDBY, bedJet.status?.mode)
+        assertNull(LiveStatus.of(bedJet.run, bedJet.status, bedJet.statusReceivedAt, bedJet.generation))
+    }
+
+    @Test
+    fun aReportSentBeforeOffDoesntTurnTheBedJetBackOn() = onMain {
+        val window = BedJet.staleReportWindow
+        BedJet.staleReportWindow = 500
+        try {
+            val model = launch()
+            model.choose(mine)
+            val bedJet = connected(mine, model)
+            bedJet.setMode(Mode.COOL)
+            val running = requireNotNull(bedJet.status)
+            assertTrue(running.isRunning)
+
+            // The BedJet reports every second, so one it sent while still cooling can arrive just after it took Off.
+            val link = unit(mine.id)
+            link.reports = false
+            val off = async { bedJet.setMode(Mode.STANDBY) }
+            waitUntil("Off to be taken") { bedJet.status?.mode == Mode.STANDBY }
+            link.onStatus?.invoke(running)
+            assertEquals(Mode.STANDBY, bedJet.status?.mode)
+            assertNull(LiveStatus.of(bedJet.run, bedJet.status, bedJet.statusReceivedAt, bedJet.generation))
+
+            // Later, a report that it's running is believed: someone turned it on again.
+            off.await()
+            delay(600)
+            link.onStatus?.invoke(running)
+            assertEquals(Mode.COOL, bedJet.status?.mode)
+        } finally {
+            BedJet.staleReportWindow = window
         }
-    override var generation: Generation = Generation.V3
-    var answers = true
-    var holdsSends = false
-    val sent = mutableListOf<List<Byte>>()
-    var stops = 0
-        private set
-    private val held = mutableListOf<CompletableDeferred<Unit>>()
-    val isHolding: Boolean get() = held.isNotEmpty()
-    val heldCount: Int get() = held.size
-
-    override var onStateChange: ((LinkState) -> Unit)? = null
-    override var onStatus: ((DeviceStatus) -> Unit)? = null
-    override val state: LinkState get() = device.state
-    override val lastStatus: DeviceStatus? get() = device.lastStatus
-
-    init {
-        attach()
     }
 
-    private fun attach() {
-        device.onStateChange = { onStateChange?.invoke(it) }
-        device.onStatus = { onStatus?.invoke(it) }
+    // From outside the app
+
+    @Test
+    fun aQuickRemoteButtonSetsItsBedJetOnceItConnects() = onMain {
+        val model = launch()
+        model.choose(mine)
+        model.choose(partners)
+        val first = bedJet(mine, model)
+        // Tapped as Lull opens, before that BedJet has connected: it's shown, and set once it says what it's doing.
+        model.applyQuickRemote(RemotePreset(Mode.HEAT, 45, 70, 30), to = first.id)
+        assertEquals(first.id, model.bedJet?.id)
+
+        val link = unit(mine.id)
+        val sent = link.sent.toList()
+        val mode = sent.indexOf(Codec.setMode(Mode.HEAT)!!.toList())
+        val temperature = sent.indexOf(Codec.setTemperature(70).toList())
+        val fan = sent.indexOf(Codec.setFan(5).toList())
+        assertTrue(mode >= 0)
+        assertTrue(mode < temperature)
+        assertTrue(temperature < fan)
+        // Last, the time, which the mode, temperature and fan each stretched to the longest Heat allows.
+        assertEquals(Codec.setRuntime(45).toList(), timerCommands(link).last())
+        assertTrue(sent.lastIndexOf(Codec.setRuntime(45).toList()) > fan)
+        assertEquals(Mode.HEAT, link.lastStatus?.mode)
+        assertEquals(70, link.lastStatus?.targetTemperature)
+        assertAbout(45 * 60, remainingSeconds(link))
+        // The other BedJet is left as it was.
+        assertFalse(unit(partners.id).sent.contains(Codec.setMode(Mode.HEAT)!!.toList()))
     }
 
-    override fun start() {
-        device.answers = answers
-        device.start()
+    @Test
+    fun aWidgetNeverTakesABedJetFromAnotherPhone() = onMain {
+        // The partner's phone has their BedJet, which this phone knows too.
+        setups[partners.id] = { it.heldElsewhere = true }
+        val model = launch()
+        model.choose(partners)
+        model.choose(mine)
+        connected(mine, model)
+        val theirs = bedJet(partners, model)
+        assertEquals(LinkState.YIELDED, theirs.linkState)
+
+        // A widget set to their side opens Lull on it, but no button on it asks their phone for it.
+        model.applyQuickRemote(RemotePreset.defaults[2], to = theirs.id)
+        assertEquals(theirs.id, model.bedJet?.id)
+        model.startNight(on = theirs.id)
+        assertEquals(0, unit(partners.id).requests)
+        assertEquals(emptyList<List<Byte>>(), unit(partners.id).sent)
+        assertNull(theirs.run)
+
+        // Touching a control in Lull still takes it over, as the Remote says it will.
+        theirs.setMode(Mode.HEAT)
+        assertEquals(1, unit(partners.id).requests)
+        assertTrue(unit(partners.id).sent.contains(Codec.setMode(Mode.HEAT)!!.toList()))
     }
 
-    override fun stop() {
-        stops += 1
-        device.stop()
+    @Test
+    fun openingLullFromAWidgetAsksNoOtherPhone() = onMain {
+        // The partner's phone has their BedJet, which this phone shows.
+        setups[partners.id] = { it.heldElsewhere = true }
+        val model = launch()
+        model.choose(partners)
+        val theirs = bedJet(partners, model)
+        model.appMovedToBackground()
+        val starts = unit(partners.id).starts
+        val listens = unit(partners.id).listens
+
+        // A Quick Remote button opens Lull, as iOS may, coming to the screen before the button's command reaches it.
+        AppCommands.handler = {}
+        try {
+            model.appBecameActive()
+            AppCommands.send(AppCommands.Command.Remote(RemotePreset.defaults[2], theirs.id))
+            delay(AppModel.ASK_DELAY_MS + 1_000)
+            assertEquals(starts, unit(partners.id).starts)
+            assertTrue(unit(partners.id).listens > listens)
+            assertEquals(LinkState.YIELDED, theirs.linkState)
+
+            // Opened as usual, Lull asks for the BedJet on screen.
+            model.appMovedToBackground()
+            model.appBecameActive()
+            waitUntil("Lull to ask for their BedJet") { unit(partners.id).starts > starts }
+        } finally {
+            AppCommands.handler = null
+        }
     }
 
-    override fun requestControl() = start()
+    @Test
+    fun aWidgetLeavesAScheduleFromAnotherPhoneRunning() = onMain {
+        // The partner's phone started a schedule on this BedJet, then let go of it, as Lull does off screen.
+        val theirs = StoredProgram("Theirs", listOf(ProgramStep(Mode.COOL, fanStep = 7, temperature = 40, hours = 2, minutes = 0)))
+        setups[mine.id] = { it.device = DemoLink("BEDJET_3", listOf(theirs, null, null), units) }
+        unit(mine.id).device.startProgram(0)
+        assertTrue(unit(mine.id).device.programStep > 0)
+        val model = launch()
+        model.choose(mine)
+        val bedJet = connected(mine, model)
+        assertNotNull(bedJet.runningElsewhereStep)
 
-    override suspend fun send(command: ByteArray) {
-        if (holdsSends) CompletableDeferred<Unit>().also { held += it }.await()
-        if (state != LinkState.READY) throw BedJetError.NotConnected
-        sent += command.toList()
-        device.send(command)
+        // Neither Off on a Quick Remote nor Start Night ends it.
+        val sent = unit(mine.id).sent.toList()
+        model.applyQuickRemote(RemotePreset.defaults[2], to = null)
+        model.startNight(on = bedJet.id)
+        assertEquals(sent, unit(mine.id).sent)
+        assertTrue(unit(mine.id).device.programStep > 0)
+        assertNull(bedJet.run)
     }
 
-    override suspend fun query(request: Int): ByteArray {
-        if (state != LinkState.READY) throw BedJetError.NotConnected
-        return device.query(request)
-    }
+    @Test
+    fun aQuickRemoteButtonDoesNothingItCant() = onMain {
+        setups[mine.id] = { it.generation = Generation.V2 }
+        val model = launch()
+        model.choose(partners)
+        model.choose(mine)
+        val first = connected(mine, model)
+        // What Lull reads from a BedJet on connecting is done.
+        delay(2_000)
+        val sent = unit(mine.id).sent.toList()
 
-    fun release() {
-        holdsSends = false
-        val waiting = held.toList()
-        held.clear()
-        for (continuation in waiting) continuation.complete(Unit)
-    }
-
-    /** Lets only the oldest command in flight through; the rest stay held. */
-    fun releaseFirst() {
-        if (held.isEmpty()) return
-        held.removeAt(0).complete(Unit)
-    }
-
-    /** A status report, however late it arrives. */
-    fun report(status: DeviceStatus) {
-        onStatus?.invoke(status)
+        // Dry, which a V2 lacks, and a BedJet forgotten since, or never known.
+        model.applyQuickRemote(RemotePreset(Mode.DRY, 45, 60, 60), to = first.id)
+        model.applyQuickRemote(RemotePreset.defaults[0], to = UUID.randomUUID().toString())
+        assertEquals(sent, unit(mine.id).sent)
+        assertEquals(first.id, model.bedJet?.id)
+        assertFalse(unit(partners.id).sent.contains(Codec.setMode(Mode.COOL)!!.toList()))
     }
 }

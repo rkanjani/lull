@@ -9,22 +9,25 @@ import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import com.rohankanjani.lull.bedjetkit.BedJetDiscovery
 import com.rohankanjani.lull.bedjetkit.BedJetLink
 import com.rohankanjani.lull.bedjetkit.DemoDiscovery
 import com.rohankanjani.lull.bedjetkit.DemoLink
 import com.rohankanjani.lull.bedjetkit.Generation
 import com.rohankanjani.lull.bedjetkit.LinkState
+import com.rohankanjani.lull.bedjetkit.Mode
 import com.rohankanjani.lull.bedjetkit.NearbyBedJet
 import com.rohankanjani.lull.bedjetkit.StoredProgram
 import com.rohankanjani.lull.widgets.WidgetUpdates
 import com.rohankanjani.lull.widgets.requestTileUpdates
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 
@@ -44,6 +47,8 @@ data class LaunchOptions(
     val demoStartsUnchosen: Boolean = false,
     /** Makes the first simulated BedJet never answer, as if it were unplugged. */
     val demoFirstUnitAway: Boolean = false,
+    /** Makes the simulated BedJets say newer firmware is available. */
+    val demoFirmwareUpdate: Boolean = false,
 )
 
 /** Where Lull keeps what it saves. UI tests (`ephemeral`) and model tests keep nothing in the app's own place. */
@@ -70,17 +75,21 @@ class Storage(
 }
 
 /**
+ * One for the whole app, kept by [LullApplication], so an errand from the watch finds the same BedJets the screens show.
  * @param makeLink Connects to a BedJet. By default a simulated one in demo mode and Bluetooth otherwise.
  * @param discovery Finds BedJets nearby, given whether demo mode is on.
+ * @param onScreen Whether Lull is on screen as it starts. The watch can start Lull in the background, where it has no
+ *   business holding a BedJet.
  */
 class AppModel(
-    application: Application,
+    val application: Application,
     val options: LaunchOptions,
     val storage: Storage = Storage.app(application, options),
     demoMode: Boolean? = null,
     private val makesLink: ((BedJet) -> BedJetLink)? = null,
     discovery: ((Boolean) -> BedJetDiscovery)? = null,
-) : AndroidViewModel(application) {
+    onScreen: Boolean = true,
+) {
     /**
      * The BedJets this phone was told to use, in the order they were chosen. Each stays connected, so a
      * schedule or setting on one is never disturbed by looking at another.
@@ -113,6 +122,7 @@ class AppModel(
             fahrenheit = value
             prefs.edit().putBoolean("useFahrenheit", value).apply()
             publishWidgets()
+            publishLiveNotifications()
         }
 
     private var demo by mutableStateOf(demoMode ?: (isEmulator() || prefs.getBoolean("demoMode", false)))
@@ -131,16 +141,27 @@ class AppModel(
 
     var errorMessage by mutableStateOf<String?>(null)
 
+    /** Set when a BedJet would be shown in a Live Update but notifications aren't allowed, so Lull asks once. */
+    var wantsNotificationPermission by mutableStateOf(false); private set
+
+    /**
+     * Whether Lull is on screen. Off screen it holds no BedJet, so an errand from the watch connects, does what was
+     * asked and lets go again.
+     */
+    var isOnScreen: Boolean = onScreen; private set
+
     /**
      * Where the screens run what the person asked for. It outlives the screen that asked, as an
      * unstructured Task does on iOS, so a card that disappears mid-save doesn't cancel the save.
      */
-    val scope: CoroutineScope get() = viewModelScope
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val makesDiscovery: (Boolean) -> BedJetDiscovery =
         discovery ?: { demo -> if (demo) DemoDiscovery() else BleDiscovery(application) }
     private var discovery: BedJetDiscovery? = null
     private var lookers = 0
+    /** The ask for the BedJet on screen, waiting for Lull to have been on screen a moment. */
+    private var asking: Job? = null
     private var isLoaded = false
     /** The BedJets of the mode not in use, kept as they were saved. */
     private var otherFleet: Fleet? = null
@@ -148,11 +169,18 @@ class AppModel(
     private var retired: Map<String, String> = emptyMap()
     /** Set once the BedJet on screen was forgotten, so the next launch asks rather than picking another. */
     private var needsChoice = false
-
-    override fun onCleared() {
-        for (bedJet in bedJets) bedJet.pause()
-        discovery?.stop()
-    }
+    /**
+     * How many errands from the watch are using each BedJet. Leaving the screen doesn't interrupt them, and the last to
+     * finish lets go of the BedJet.
+     */
+    private val errands = mutableMapOf<String, Int>()
+    /** What went wrong during the errands on each BedJet, for the watch to say. */
+    private val errandReports = mutableMapOf<String, String>()
+    /**
+     * Whether what the widgets show goes to the watch too. Set once loaded, as iOS makes its watch session then:
+     * loading publishes the widgets, and the watch is handed the result once.
+     */
+    private var handsToWatch = false
 
     // BedJets
 
@@ -196,7 +224,7 @@ class AppModel(
         bedJet.pause()
         bedJet.unit?.let { unit ->
             retired = retired + (unit to bedJet.id)
-            if (!bedJet.isDemo) BleLink.forget(getApplication(), unit)
+            if (!bedJet.isDemo) BleLink.forget(application, unit)
         }
         bedJets = bedJets.filter { it !== bedJet }
         if (selectedID == bedJet.id) {
@@ -224,34 +252,241 @@ class AppModel(
     }
 
     fun report(message: String, from: BedJet) {
-        errorMessage = if (hasSeveralBedJets) "${title(from)}: $message" else message
+        val message = if (hasSeveralBedJets) "${title(from)}: $message" else message
+        // Off screen, an alert would wait for the next time Lull is opened; the watch says it now instead. A refresh,
+        // which nothing answers, leaves it for then.
+        if (from.id in errands) {
+            errandReports[from.id] = message
+            if (!isOnScreen) return
+        }
+        errorMessage = message
     }
 
     fun appMovedToBackground() {
-        for (bedJet in bedJets) bedJet.pause()
+        asking?.cancel()
+        asking = null
+        AppCommands.openedToAct = false
+        isOnScreen = false
+        // An errand from the watch lets go of its BedJet itself, once it's done.
+        for (bedJet in bedJets) if (bedJet.id !in errands) bedJet.pause()
         discovery?.stop()
+        // A redraw asked for moments after another can be held back, and the BedJet changes in bursts, so the
+        // widgets are redrawn once more on leaving, with what Lull last knew.
+        publishWidgets(forced = true)
     }
 
+    /**
+     * Lull came on screen. A model made on screen is already talking to its BedJets, so nothing is started again; only
+     * an ask still waiting for its moment waits from now.
+     */
     fun appBecameActive() {
-        for (bedJet in bedJets) bedJet.resume(asking = bedJet.id == selectedID)
+        if (isOnScreen) {
+            // Made on screen, Lull may only be shown now, with a widget's command after that, so the ask waits from now.
+            if (asking != null) askForShownSoon()
+            return
+        }
+        isOnScreen = true
+        for (bedJet in bedJets) bedJet.resume(asking = false)
+        askForShownSoon()
         if (lookers > 0) discovery?.start()
+    }
+
+    // Tonight and the Remote, for the watch
+
+    /**
+     * Starts tonight on a BedJet, as Start Night on the watch does, once its errand has reached it. A night already
+     * under way, from this phone or another, is left running. Widgets, tiles and shortcuts use `startNight(on:)` with
+     * an ID instead, which only sets a BedJet that's free. Nothing is sent while another command of Lull's is under
+     * way on the BedJet, which this returns false for, so the watch can say so.
+     */
+    suspend fun startNight(on: BedJet): Boolean {
+        if (on.isBusy) return false
+        if (on.run != null || on.runningElsewhereStep != null) return true
+        on.startTonight()
+        return true
+    }
+
+    /**
+     * Sets a BedJet as the watch's Remote asks. Like choosing the mode on the Remote, a schedule running on it ends.
+     * The watch's Remote names what was changed on it, and only that is set: the rest stays as the BedJet has it,
+     * which may have moved on since the watch last heard. Quick Remote buttons use [applyQuickRemote] instead.
+     * Nothing is sent while another command of Lull's is under way on the BedJet, which this returns false for.
+     */
+    suspend fun applyRemote(preset: RemotePreset, to: BedJet, changed: Set<RemoteSetting>? = null): Boolean {
+        if (to.isBusy) return false
+        // A watch can ask for anything, and an older or newer one may not know this BedJet's limits.
+        val preset = preset.clamped
+        // The Remote never offers a mode this kind of BedJet lacks, so a button set up for another kind does nothing.
+        if (preset.mode != Mode.STANDBY && !to.generation.supports(preset.mode)) return true
+        val changes = changed ?: RemoteSetting.entries.toSet()
+        // After the first step, each only while the BedJet is still this phone's, as for a Quick Remote button: one
+        // handed to another phone meanwhile isn't asked back, and one out of reach says so after one wait rather than
+        // one for each setting, which together would outlast the watch's.
+        var stepped = false
+        fun carriesOn(): Boolean {
+            val carries = !stepped || to.isConnected
+            stepped = true
+            return carries
+        }
+        if (RemoteSetting.MODE in changes && carriesOn()) to.setMode(preset.mode)
+        if (preset.mode == Mode.STANDBY) return true
+        if (RemoteSetting.TEMPERATURE in changes && to.adjustsTemperature(preset.mode) && carriesOn()) {
+            to.setTemperature(preset.temperature)
+        }
+        if (RemoteSetting.FAN in changes && preset.mode.usesFan && carriesOn()) to.setFan(preset.fanPercent)
+        // Last: choosing the mode starts it at the longest run the BedJet allows.
+        if (RemoteSetting.TIME in changes && carriesOn()) to.setRuntime(preset.minutes)
+        return true
+    }
+
+    /** Stops using every BedJet, for a model replaced by a fresh one, as a test's new launch does. */
+    fun close() {
+        for (bedJet in bedJets) bedJet.pause()
+        discovery?.stop()
+        scope.cancel()
+    }
+
+    // Errands from the watch
+
+    /**
+     * Does what the watch asked, on the BedJet it names or the one on screen, and says how it went. The watch shows
+     * what Lull hands the widgets, so this hands them what changed. Off screen Lull holds no BedJet, so it connects,
+     * waits to hear what the BedJet is doing, and lets go again once it's done.
+     */
+    suspend fun runErrand(command: WatchCommand): WatchReply {
+        if (command is WatchCommand.Refresh) {
+            refresh()
+            return WatchReply.done
+        }
+        val noBedJet = WatchReply.failed("Choose your BedJet in Lull on your phone first.")
+        val named = command.bedJet
+        val bedJet = (if (named != null) bedJets.firstOrNull { it.id == named } else this.bedJet) ?: return noBedJet
+        beginErrand(bedJet)
+        // Done with the BedJet however the errand ends, once the reply below is read: being done clears what went wrong.
+        // Android can stop the errand's worker partway, which cancels it.
+        try {
+            if (!isOnScreen || !bedJet.isConnected) {
+                val asked = System.currentTimeMillis()
+                bedJet.resume(asking = true)
+                bedJet.awaitReport(asked, timeout = errandPatience)
+            }
+            // Forgotten while the errand waited for it, the BedJet is no longer this phone's to set.
+            if (!uses(bedJet)) return noBedJet
+            // What the connection turned up before the errand's own command, such as a night that ended early, isn't how
+            // the errand went: Lull says it once it's opened, as without the watch.
+            if (errands[bedJet.id] == 1) errandReports.remove(bedJet.id)?.let { errorMessage = it }
+            // Another command of Lull's under way on the BedJet, such as a schedule being saved, leaves it alone: the watch
+            // says so, rather than that it went, so the person can try again.
+            val wasFree = when (command) {
+                is WatchCommand.StartNight -> startNight(bedJet)
+                is WatchCommand.EndNight -> { bedJet.endNight(); true }
+                is WatchCommand.Remote -> applyRemote(command.preset, bedJet, command.changed)
+                WatchCommand.Refresh -> true
+            }
+            if (!wasFree) return WatchReply.failed(WatchMessages.BUSY)
+            if (bedJet.needsSlotChoice) {
+                errandReports[bedJet.id] = "Your BedJet's three slots are full. Open Lull on your phone to pick one to reuse."
+            }
+            return errandReports[bedJet.id]?.let(WatchReply::failed) ?: WatchReply.done
+        } finally {
+            endErrand(bedJet)
+            publishWidgets()
+        }
+    }
+
+    /** Whether a BedJet is still one of this phone's, not forgotten or left behind by a switch to or from demo mode. */
+    private fun uses(bedJet: BedJet): Boolean = bedJets.any { it === bedJet }
+
+    /** Holds on to a BedJet for an errand. The first errand on it starts with nothing gone wrong. */
+    private fun beginErrand(bedJet: BedJet) {
+        if (bedJet.id !in errands) errandReports.remove(bedJet.id)
+        errands[bedJet.id] = (errands[bedJet.id] ?: 0) + 1
+    }
+
+    /**
+     * Done with a BedJet. Off screen, the last errand on it lets it go, so an errand that started later isn't cut off.
+     * One forgotten meanwhile is let go on screen too, since nothing else would.
+     */
+    private fun endErrand(bedJet: BedJet) {
+        val left = (errands[bedJet.id] ?: 1) - 1
+        if (left > 0) {
+            errands[bedJet.id] = left
+            return
+        }
+        errands.remove(bedJet.id)
+        errandReports.remove(bedJet.id)
+        if (!isOnScreen || !uses(bedJet)) bedJet.pause()
+        // One chosen again meanwhile is a new BedJet with the same ID, which leaving the screen skipped for this errand.
+        if (!isOnScreen) bedJets.firstOrNull { it.id == bedJet.id && it !== bedJet }?.pause()
+    }
+
+    /**
+     * Hears what every BedJet is doing now, for a watch that hasn't heard in a while. Off screen, only BedJets no
+     * other phone is using are asked, so a partner's night is never interrupted for a look.
+     */
+    private suspend fun refresh() {
+        val asked = System.currentTimeMillis()
+        val listening = if (isOnScreen) emptyList() else bedJets
+        for (bedJet in listening) {
+            beginErrand(bedJet)
+            bedJet.resume(asking = false)
+        }
+        try {
+            // One wait for them all: each gets what's left of it.
+            val deadline = System.currentTimeMillis() + errandPatience
+            for (bedJet in listening) bedJet.awaitReport(asked, timeout = deadline - System.currentTimeMillis())
+        } finally {
+            for (bedJet in listening) endRefresh(bedJet)
+            publishWidgets()
+        }
+    }
+
+    /**
+     * Done with a BedJet a refresh held. Nothing answers a refresh, so once it's the last errand on the BedJet, what
+     * went wrong, such as a night that ended early, waits in Lull for the next time it's opened, as without the watch.
+     */
+    private fun endRefresh(bedJet: BedJet) {
+        if (errands[bedJet.id] == 1) errandReports[bedJet.id]?.let { errorMessage = it }
+        endErrand(bedJet)
     }
 
     /** Bluetooth access was just granted or refused; look at the radio again. */
     fun permissionsChanged() {
         if (demoMode) return
-        for (bedJet in bedJets) bedJet.connect(asking = bedJet.id == selectedID)
+        for (bedJet in bedJets) bedJet.connect(asking = false)
+        askForShownSoon()
         if (lookers > 0) discovery?.start()
+    }
+
+    /**
+     * Asks another phone for the BedJet on screen, once Lull has been on screen a moment. Every BedJet connects by
+     * itself straight away if it's free; asking only matters when another phone has it. The moment's wait lets a widget,
+     * tile or shortcut that opened Lull say so first ([AppCommands.openedToAct]), and then nothing is asked.
+     */
+    private fun askForShownSoon() {
+        asking?.cancel()
+        val id = selectedID ?: return
+        asking = scope.launch {
+            delay(ASK_DELAY_MS)
+            asking = null
+            val shown = bedJet
+            if (!isOnScreen || AppCommands.openedToAct || shown == null || shown.id != id || shown.isConnected) return@launch
+            shown.resume(asking = true)
+        }
     }
 
     fun makeLink(bedJet: BedJet): BedJetLink {
         makesLink?.let { return it(bedJet) }
-        if (!bedJet.isDemo) return BleLink(getApplication(), bedJet.unit)
+        if (!bedJet.isDemo) return BleLink(application, bedJet.unit)
         return DemoLink(
             name = bedJet.name ?: DemoLink.DEFAULT_NAME,
             slots = listOf(StoredProgram("Summer nights", Schedule.templates[2].program.steps), null, null),
             scope = scope,
-        ).apply { answers = !(options.demoFirstUnitAway && bedJet.unit == DemoDiscovery.SIMULATED[0].id) }
+            wifiNetwork = bedJet.wifiNetwork,
+        ).apply {
+            answers = !(options.demoFirstUnitAway && bedJet.unit == DemoDiscovery.SIMULATED[0].id)
+            if (options.demoFirmwareUpdate) offerFirmwareUpdate()
+        }
     }
 
     private fun show(fleet: Fleet) {
@@ -262,7 +497,26 @@ class AppModel(
         // Versions that knew several BedJets showed the first until another was picked.
         selectedID = if (needsChoice) null
         else fleet.selected?.let { id -> bedJets.firstOrNull { it.id == id }?.id } ?: bedJets.firstOrNull()?.id
-        for (bedJet in bedJets) bedJet.connect(asking = bedJet.id == selectedID)
+        // Off screen, as when the watch starts Lull, nothing connects, and above all no other phone is asked for its BedJet.
+        // On screen, the one shown is asked for after a moment, as when Lull comes on screen.
+        for (bedJet in bedJets) bedJet.connect(asking = false, resuming = isOnScreen)
+        if (isOnScreen) askForShownSoon()
+    }
+
+    // From outside the app
+
+    /** A Quick Remote button: sets the BedJet it was set to, or the one on screen, to its preset, if that BedJet is free. */
+    suspend fun applyQuickRemote(preset: RemotePreset, to: String?) {
+        // From a widget set to one BedJet: that one, and none rather than another if Lull can't switch now.
+        if (to != null && !select(to)) return
+        bedJet?.applyPreset(preset)
+    }
+
+    /** Starts tonight from a widget, a tile or a shortcut: on the BedJet named, or the one on screen, if it's free. */
+    suspend fun startNight(on: String?) {
+        // Started from a widget showing one BedJet: that one, and none rather than another if Lull can't switch now.
+        if (on != null && !select(on)) return
+        bedJet?.startTonightIfFree()
     }
 
     // Looking for BedJets
@@ -411,6 +665,7 @@ class AppModel(
     fun save() {
         if (!isLoaded) return
         publishWidgets()
+        publishLiveNotifications()
         val file = storage.file("lull.json") ?: return
         val saved = Saved(
             schedules = schedules,
@@ -429,10 +684,14 @@ class AppModel(
 
     /**
      * Hands the widgets and tiles what they show, for the BedJet on screen, and redraws them when it changed.
-     * Widgets can't reach the BedJet, so this is all they know until Lull is opened again.
+     * Widgets can't reach the BedJet, so this is all they know until Lull is opened again. [forced] redraws them even
+     * if nothing changed.
      */
-    fun publishWidgets() {
+    fun publishWidgets(forced: Boolean = false) {
         if (!isLoaded || !storage.publishesWidgets) return
+        val context = application
+        // Called with every report from a BedJet, so what was last handed over is kept rather than read back.
+        val before = publishedWidgets ?: WidgetSnapshot.load(context)
         val bedJet = bedJet
         val snapshot = WidgetSnapshot(
             tonight = bedJet?.tonight,
@@ -440,25 +699,85 @@ class AppModel(
             recentHistory = WidgetSnapshot.recent(bedJet?.history.orEmpty()),
             useFahrenheit = useFahrenheit,
             generation = bedJet?.generation ?: Generation.V3,
+            bedJets = bedJets.map { one -> widgetBedJet(one, before?.bedJets?.firstOrNull { it.id == one.id }) },
+            onScreen = selectedID,
         )
-        val context = getApplication<Application>()
-        if (!snapshot.save(context)) return
+        val changed = snapshot != before
+        publishedWidgets = snapshot
+        if (changed && handsToWatch) PhoneSession.send(context, snapshot)
+        val saved = changed && snapshot.save(context)
+        if (!saved && !forced) return
         scope.launch { WidgetUpdates.refresh(context) }
         requestTileUpdates(context)
+    }
+
+    private var publishedWidgets: WidgetSnapshot? = null
+
+    /** One BedJet as the widgets see it. */
+    private fun widgetBedJet(bedJet: BedJet, before: WidgetBedJet?): WidgetBedJet {
+        val now = System.currentTimeMillis()
+        val current = LiveStatus.of(bedJet.run, bedJet.status, bedJet.statusReceivedAt, bedJet.generation, now)
+        val isWaiting = WidgetSnapshot.isWaiting(bedJet.status, bedJet.isSavingSchedule)
+        val live = WidgetSnapshot.live(current, before?.live, isWaiting, now)
+        return WidgetBedJet(bedJet.id, title(bedJet), live, bedJet.tonight, bedJet.generation, WidgetSnapshot.recent(bedJet.history))
+    }
+
+    // Live Updates
+
+    private val liveNotifications by lazy { LiveNotifications(application) }
+
+    /**
+     * Shows the running BedJets in a Live Update in the status bar, and takes out any that stopped, were forgotten or
+     * belong to the other mode.
+     */
+    fun publishLiveNotifications() {
+        // UI tests (`ephemeral`) start nights too, and would leave Live Updates behind them, or stop to ask for notifications.
+        if (!isLoaded || !storage.publishesWidgets || options.ephemeral) return
+        val wanted = mutableListOf<Pair<String, LiveNotifications.Wanted>>()
+        for (bedJet in bedJets) {
+            val status = LiveStatus.of(bedJet.run, bedJet.status, bedJet.statusReceivedAt, bedJet.generation)
+            // Starting a night reports the BedJet's program before the night is known here; what's up stays until then
+            // and moves straight on to the night, rather than ending and starting over.
+            if (bedJet.isSavingSchedule) {
+                wanted += bedJet.id to LiveNotifications.Wanted.Keep
+            } else if (status != null) {
+                wanted += bedJet.id to LiveNotifications.Wanted.Show(LiveSide(bedJet.id, status, title(bedJet), bedJet.generation))
+            } else if (bedJet.status == null || LiveStatus.awaitsSecondHalf(bedJet.status)) {
+                // Not heard from yet, or heard only half: a reconnect shouldn't end what's up and start it again.
+                wanted += bedJet.id to LiveNotifications.Wanted.Keep
+            }
+        }
+        val blocked = liveNotifications.show(wanted, useFahrenheit)
+        if (blocked && !prefs.getBoolean("askedForNotifications", false)) wantsNotificationPermission = true
+    }
+
+    /** The notification permission was just granted or refused. Lull doesn't ask again either way. */
+    fun notificationPermissionAnswered() {
+        prefs.edit().putBoolean("askedForNotifications", true).apply()
+        wantsNotificationPermission = false
+        publishLiveNotifications()
     }
 
     // Last, so every property above is set before anything is loaded or connected.
     init {
         load()
+        handsToWatch = storage.publishesWidgets
+        if (handsToWatch) publishedWidgets?.let { PhoneSession.send(application, it) }
     }
 
     companion object {
-        val json = Json { ignoreUnknownKeys = true }
+        /** How long an errand waits to hear from a BedJet before getting on with it, in milliseconds. Tests wait less. */
+        var errandPatience = 8_000L
+
+        val json get() = lullJson
+
+        /** How long Lull is on screen before asking another phone for the BedJet shown, as on iOS. */
+        const val ASK_DELAY_MS = 1_500L
 
         /** Four characters of the identifier this phone knows the unit by. They never change, unlike names. */
         fun code(unit: String): String = unit.filter { it.isLetterOrDigit() }.take(4).uppercase()
 
-        private fun usesUSUnits(): Boolean = LocaleData.getMeasurementSystem(ULocale.getDefault()) == LocaleData.MeasurementSystem.US
+        internal fun usesUSUnits(): Boolean = LocaleData.getMeasurementSystem(ULocale.getDefault()) == LocaleData.MeasurementSystem.US
 
         /** The emulator has no BedJet nearby, so it always uses the simulated one, like the iOS Simulator. */
         private fun isEmulator(): Boolean =

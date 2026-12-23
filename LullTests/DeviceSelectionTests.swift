@@ -194,6 +194,127 @@ final class DeviceSelectionTests: XCTestCase {
         XCTAssertEqual(model.bedJet?.unit, guest.id)
     }
 
+    /// A real BedJet 3 sends each report in two halves, and right after reconnecting, such as after restarting to check
+    /// for firmware, only the first half comes for a moment. Its settings stay shown meanwhile, so the sheet holds still.
+    func testSettingsStayWhileAReportsSecondHalfIsLate() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("a full report") { bedJet.settings != nil }
+        let settings = bedJet.settings
+        var firstHalf = try XCTUnwrap(bedJet.status)
+        firstHalf.extra = nil
+        unit(mine.id).report(firstHalf)
+        XCTAssertNil(bedJet.status?.extra)
+        XCTAssertEqual(bedJet.settings, settings)
+    }
+
+    /// A BedJet checking for firmware restarts partway through, by itself or for another phone, so nothing is sent
+    /// meanwhile: not a command, not a night, not another check or network.
+    func testNothingIsSentWhileTheBedJetChecksForFirmware() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("a full report") { bedJet.settings != nil }
+        var checking = try XCTUnwrap(bedJet.status)
+        checking.extra?.wifiPhase = Codec.WiFiPhase.checking
+        unit(mine.id).report(checking)
+        XCTAssertFalse(bedJet.canControl)
+        XCTAssertFalse(bedJet.canUpdateFirmware)
+        XCTAssertFalse(bedJet.canJoinWiFi)
+
+        let sentBefore = unit(mine.id).sent.count
+        await bedJet.setMode(.heat)
+        await bedJet.startTonight()
+        await bedJet.updateFirmware()
+        XCTAssertEqual(unit(mine.id).sent.count, sentBefore)
+        XCTAssertNotNil(model.errorMessage)
+
+        // Done: the result stays in the report, and the BedJet is free again.
+        var done = checking
+        done.extra?.wifiPhase = Codec.WiFiPhase.upToDate
+        unit(mine.id).report(done)
+        XCTAssertTrue(bedJet.canControl)
+        XCTAssertTrue(bedJet.canUpdateFirmware)
+    }
+
+    /// Restarting to install firmware lasts until the BedJet restarts. It may still say so once it's back.
+    func testRestartingToInstallOnlyHoldsUntilTheBedJetRestarts() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("a full report") { bedJet.settings != nil }
+        var installing = try XCTUnwrap(bedJet.status)
+        installing.extra?.wifiPhase = Codec.WiFiPhase.installing
+        unit(mine.id).report(installing)
+        XCTAssertFalse(bedJet.canControl)
+
+        // Gone, so restarted: the same result showing afterwards is the one from before.
+        unit(mine.id).stop()
+        unit(mine.id).report(installing)
+        XCTAssertTrue(bedJet.canControl)
+    }
+
+    /// Like a real BedJet 3, the simulated one restarts to check, downloads the newer firmware it offered, then
+    /// restarts into it. Lull holds on to it throughout, and says what it's on once it's back.
+    func testAnOfferedUpdateIsInstalledAndSaidOnceBack() async throws {
+        setups[mine.id] = { $0.device.offerFirmwareUpdate() }
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("the offer") { bedJet.firmwarePrompt == .available }
+        bedJet.deferFirmwareUpdate()
+        await bedJet.updateFirmware(offered: true)
+        XCTAssertTrue(bedJet.expectsRestart)
+        XCTAssertFalse(bedJet.canControl)
+        XCTAssertNil(bedJet.firmwarePrompt)
+
+        try await waitUntil("the BedJet to be back on the new firmware", timeout: 30) { bedJet.firmware == "V1.21 (demo)" }
+        guard case let .finished(activity)? = bedJet.firmwarePrompt else { return XCTFail("How it went wasn't said") }
+        XCTAssertEqual(activity.installed, "V1.21 (demo)")
+        XCTAssertFalse(bedJet.expectsRestart)
+        XCTAssertTrue(bedJet.canControl)
+        XCTAssertEqual(unit(mine.id).sent.filter { $0 == Codec.updateFirmware }.count, 1)
+        bedJet.dismissFirmwareResult()
+        XCTAssertNil(bedJet.firmwarePrompt)
+    }
+
+    /// Updating restarts the BedJet, so it waits for the air to be off and the night to be over.
+    func testAnUpdateWaitsForTheAirToBeOff() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("a report") { bedJet.status != nil }
+        XCTAssertTrue(bedJet.canUpdateFirmware)
+        await bedJet.setMode(.heat)
+        try await waitUntil("the air to be on") { bedJet.status?.mode == .heat }
+        XCTAssertFalse(bedJet.canUpdateFirmware)
+        await bedJet.updateFirmware()
+        XCTAssertFalse(unit(mine.id).sent.contains(Codec.updateFirmware))
+        await bedJet.setMode(.standby)
+        try await waitUntil("the air to be off") { bedJet.status?.mode == .standby }
+        XCTAssertTrue(bedJet.canUpdateFirmware)
+    }
+
+    /// The BedJet's word that newer firmware is available is offered once and then waits in the sheet. Lull leaves
+    /// it for the BedJet to clear, so other phones and the official app still see it.
+    func testAnOfferedUpdateIsAskedAboutOnceAndLeftSet() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        try await waitUntil("a full report") { bedJet.settings != nil }
+        var offered = try XCTUnwrap(bedJet.status)
+        offered.extra?.notification = Codec.Notification.updateAvailable
+        unit(mine.id).report(offered)
+        XCTAssertTrue(bedJet.updateAvailable)
+        XCTAssertEqual(bedJet.firmwarePrompt, .available)
+
+        bedJet.deferFirmwareUpdate()
+        XCTAssertNil(bedJet.firmwarePrompt)
+        XCTAssertTrue(bedJet.updateAvailable)
+        XCTAssertFalse(unit(mine.id).sent.contains(Codec.acknowledgeNotification))
+    }
+
     func testACommandMeantForOneBedJetNeverReachesAnother() async throws {
         let model = launch()
         model.choose(mine)
@@ -576,74 +697,166 @@ final class DeviceSelectionTests: XCTestCase {
         XCTAssertEqual(timerCommands(unit), [])
         XCTAssertEqual(try remainingSeconds(unit), 675 * 60, accuracy: 15)
     }
-}
 
-/// A BedJet for tests. It speaks like the simulated one, but connects only when allowed, records every command,
-/// can hold a command in flight, and keeps its state between connections like a real unit.
-@MainActor
-final class FakeLink: BedJetLink {
-    var device: DemoLink { didSet { attach() } }
-    var generation: Generation = .v3
-    var answers = true
-    var holdsSends = false
-    private(set) var sent: [Data] = []
-    private(set) var stops = 0
-    private var held: [CheckedContinuation<Void, Never>] = []
-    var isHolding: Bool { !held.isEmpty }
-    var heldCount: Int { held.count }
+    // MARK: Turning off
 
-    var onStateChange: ((LinkState) -> Void)?
-    var onStatus: ((DeviceStatus) -> Void)?
-    var state: LinkState { device.state }
-    var lastStatus: DeviceStatus? { device.lastStatus }
+    func testTurningOffStopsShowingTheBedJetBeforeItReports() async throws {
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        await bedJet.setMode(.heat)
+        XCTAssertNotNil(LiveStatus.of(run: bedJet.run, status: bedJet.status, reportedAt: bedJet.statusReceivedAt,
+                                      generation: bedJet.generation))
 
-    init(name: String) {
-        device = DemoLink(name: name)
-        attach()
+        // Lull lets go of the BedJet once it leaves the screen, which can be before the BedJet says it's off. It took
+        // the command, so it's no longer shown as running.
+        unit(mine.id).reports = false
+        await bedJet.setMode(.standby)
+        XCTAssertEqual(bedJet.status?.mode, .standby)
+        XCTAssertNil(LiveStatus.of(run: bedJet.run, status: bedJet.status, reportedAt: bedJet.statusReceivedAt,
+                                   generation: bedJet.generation))
     }
 
-    private func attach() {
-        device.onStateChange = { [weak self] in self?.onStateChange?($0) }
-        device.onStatus = { [weak self] in self?.onStatus?($0) }
+    func testAReportSentBeforeOffDoesntTurnTheBedJetBackOn() async throws {
+        let window = BedJet.staleReportWindow
+        BedJet.staleReportWindow = 0.5
+        defer { BedJet.staleReportWindow = window }
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        await bedJet.setMode(.cool)
+        let running = try XCTUnwrap(bedJet.status)
+        XCTAssertTrue(running.isRunning)
+
+        // The BedJet reports every second, so one it sent while still cooling can arrive just after it took Off.
+        let link = unit(mine.id)
+        link.reports = false
+        let off = Task { await bedJet.setMode(.standby) }
+        try await waitUntil("Off to be taken") { bedJet.status?.mode == .standby }
+        link.onStatus?(running)
+        XCTAssertEqual(bedJet.status?.mode, .standby)
+        XCTAssertNil(LiveStatus.of(run: bedJet.run, status: bedJet.status, reportedAt: bedJet.statusReceivedAt,
+                                   generation: bedJet.generation))
+
+        // Later, a report that it's running is believed: someone turned it on again.
+        await off.value
+        try await Task.sleep(nanoseconds: 600_000_000)
+        link.onStatus?(running)
+        XCTAssertEqual(bedJet.status?.mode, .cool)
     }
 
-    func start() {
-        device.answers = answers
-        device.start()
+    // MARK: From outside the app
+
+    func testAQuickRemoteButtonSetsItsBedJetOnceItConnects() async throws {
+        let model = launch()
+        model.choose(mine)
+        model.choose(partners)
+        let first = try bedJet(mine, in: model)
+        // Tapped as Lull opens, before that BedJet has connected: it's shown, and set once it says what it's doing.
+        await model.applyQuickRemote(RemotePreset(mode: .heat, minutes: 45, temperature: 70, fanPercent: 30), to: first.id)
+        XCTAssertEqual(model.bedJet?.id, first.id)
+
+        let link = unit(mine.id), sent = link.sent
+        let mode = try XCTUnwrap(sent.firstIndex(of: XCTUnwrap(Codec.setMode(.heat))))
+        let temperature = try XCTUnwrap(sent.firstIndex(of: Codec.setTemperature(70)))
+        let fan = try XCTUnwrap(sent.firstIndex(of: Codec.setFan(step: 5)))
+        XCTAssertLessThan(mode, temperature)
+        XCTAssertLessThan(temperature, fan)
+        // Last, the time, which the mode, temperature and fan each stretched to the longest Heat allows.
+        XCTAssertEqual(timerCommands(link).last, Codec.setRuntime(minutes: 45))
+        XCTAssertGreaterThan(try XCTUnwrap(sent.lastIndex(of: Codec.setRuntime(minutes: 45))), fan)
+        XCTAssertEqual(link.lastStatus?.mode, .heat)
+        XCTAssertEqual(link.lastStatus?.targetTemperature, 70)
+        XCTAssertEqual(try remainingSeconds(link), 45 * 60, accuracy: 15)
+        // The other BedJet is left as it was.
+        XCTAssertFalse(unit(partners.id).sent.contains(try XCTUnwrap(Codec.setMode(.heat))))
     }
 
-    func stop() {
-        stops += 1
-        device.stop()
+    func testAWidgetNeverTakesABedJetFromAnotherPhone() async throws {
+        // The partner's phone has their BedJet, which this phone knows too.
+        setups[partners.id] = { $0.heldElsewhere = true }
+        let model = launch()
+        model.choose(partners)
+        model.choose(mine)
+        _ = try await connected(mine, in: model)
+        let theirs = try bedJet(partners, in: model)
+        XCTAssertEqual(theirs.linkState, .yielded)
+
+        // A widget set to their side opens Lull on it, but no button on it asks their phone for it.
+        await model.applyQuickRemote(RemotePreset.defaults[2], to: theirs.id)
+        XCTAssertEqual(model.bedJet?.id, theirs.id)
+        await model.startNight(on: theirs.id)
+        XCTAssertEqual(unit(partners.id).requests, 0)
+        XCTAssertEqual(unit(partners.id).sent, [])
+        XCTAssertNil(theirs.run)
+
+        // Touching a control in Lull still takes it over, as the Remote says it will.
+        await theirs.setMode(.heat)
+        XCTAssertEqual(unit(partners.id).requests, 1)
+        XCTAssertTrue(unit(partners.id).sent.contains(try XCTUnwrap(Codec.setMode(.heat))))
     }
 
-    func requestControl() { start() }
+    func testOpeningLullFromAWidgetAsksNoOtherPhone() async throws {
+        // The partner's phone has their BedJet, which this phone shows.
+        setups[partners.id] = { $0.heldElsewhere = true }
+        let model = launch()
+        model.choose(partners)
+        let theirs = try bedJet(partners, in: model)
+        model.appMovedToBackground()
+        let starts = unit(partners.id).starts
+        let listens = unit(partners.id).listens
 
-    func send(_ command: Data) async throws {
-        if holdsSends { await withCheckedContinuation { held.append($0) } }
-        guard state == .ready else { throw BedJetError.notConnected }
-        sent.append(command)
-        try await device.send(command)
+        // A Quick Remote button opens Lull. iOS may bring Lull to the screen before handing it the button's command.
+        defer { AppCommands.handler = nil }
+        AppCommands.handler = { _ in }
+        model.appBecameActive()
+        AppCommands.send(.remote(RemotePreset.defaults[2], theirs.id))
+        try await Task.sleep(nanoseconds: AppModel.askDelay + 1_000_000_000)
+        XCTAssertEqual(unit(partners.id).starts, starts)
+        XCTAssertGreaterThan(unit(partners.id).listens, listens)
+        XCTAssertEqual(theirs.linkState, .yielded)
+
+        // Opened as usual, Lull asks for the BedJet on screen.
+        model.appMovedToBackground()
+        model.appBecameActive()
+        try await waitUntil("Lull to ask for their BedJet") { self.unit(partners.id).starts > starts }
     }
 
-    func query(_ request: UInt8) async throws -> Data {
-        guard state == .ready else { throw BedJetError.notConnected }
-        return try await device.query(request)
+    func testAWidgetLeavesAScheduleFromAnotherPhoneRunning() async throws {
+        // The partner's phone started a schedule on this BedJet, then let go of it, as Lull does off screen.
+        let theirs = StoredProgram(name: "Theirs", steps: [ProgramStep(mode: .cool, fanStep: 7, temperature: 40, hours: 2, minutes: 0)])
+        setups[mine.id] = { $0.device = DemoLink(name: "BEDJET_3", slots: [theirs, nil, nil]) }
+        try await unit(mine.id).device.startProgram(slot: 0)
+        XCTAssertGreaterThan(unit(mine.id).device.programStep, 0)
+        let model = launch()
+        model.choose(mine)
+        let bedJet = try await connected(mine, in: model)
+        XCTAssertNotNil(bedJet.runningElsewhereStep)
+
+        // Neither Off on a Quick Remote nor Start Night ends it.
+        let sent = unit(mine.id).sent
+        await model.applyQuickRemote(RemotePreset.defaults[2], to: nil)
+        await model.startNight(on: bedJet.id)
+        XCTAssertEqual(unit(mine.id).sent, sent)
+        XCTAssertGreaterThan(unit(mine.id).device.programStep, 0)
+        XCTAssertNil(bedJet.run)
     }
 
-    func release() {
-        holdsSends = false
-        let waiting = held
-        held = []
-        for continuation in waiting { continuation.resume() }
-    }
+    func testAQuickRemoteButtonDoesNothingItCant() async throws {
+        setups[mine.id] = { $0.generation = .v2 }
+        let model = launch()
+        model.choose(partners)
+        model.choose(mine)
+        let first = try await connected(mine, in: model)
+        // What Lull reads from a BedJet on connecting is done.
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        let sent = unit(mine.id).sent
 
-    /// Lets only the oldest command in flight through; the rest stay held.
-    func releaseFirst() {
-        guard !held.isEmpty else { return }
-        held.removeFirst().resume()
+        // Dry, which a V2 lacks, and a BedJet forgotten since, or never known.
+        await model.applyQuickRemote(RemotePreset(mode: .dry, minutes: 45, temperature: 60, fanPercent: 60), to: first.id)
+        await model.applyQuickRemote(RemotePreset.defaults[0], to: UUID())
+        XCTAssertEqual(unit(mine.id).sent, sent)
+        XCTAssertEqual(model.bedJet?.id, first.id)
+        XCTAssertFalse(unit(partners.id).sent.contains(try XCTUnwrap(Codec.setMode(.cool))))
     }
-
-    /// A status report, however late it arrives.
-    func report(_ status: DeviceStatus) { onStatus?(status) }
 }

@@ -9,12 +9,16 @@
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <!-- Shows a running BedJet as a Live Update in the status bar. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
 
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
 
     <application
+        android:name=".LullApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
@@ -40,6 +44,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Start Night and Quick Remote buttons on widgets, tiles and shortcuts open Lull through this, so no other
+             app can press them: it isn't exported. -->
+        <activity
+            android:name=".CommandActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <!-- Home Screen widgets. Like the iPhone app's, they read what the app last saved. -->
         <receiver
             android:name=".widgets.TonightWidgetReceiver"
@@ -63,9 +74,72 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/last_night_widget" />
         </receiver>
+        <activity
+            android:name=".widgets.BedJetConfigureActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Lull">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".widgets.QuickRemoteConfigureActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Lull">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+        <receiver
+            android:name=".widgets.BothSidesWidgetReceiver"
+            android:exported="true"
+            android:label="Both Sides">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/both_sides_widget" />
+        </receiver>
+        <receiver
+            android:name=".widgets.QuickRemoteWidgetReceiver"
+            android:exported="true"
+            android:label="Quick Remote">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/quick_remote_widget" />
+        </receiver>
         <receiver
             android:name=".widgets.WidgetTickReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".LiveNotificationReceiver"
+            android:exported="false" />
+
+        <!-- Errands from the watch, which reaches the BedJet through Lull on the phone, and watches with Lull coming
+             back in reach, to be handed what the widgets show. -->
+        <service
+            android:name=".PhoneSessionService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/lull/command"
+                    android:scheme="wear" />
+            </intent-filter>
+            <!-- A capability change's path is the capability's name, WatchMessages.WATCH_CAPABILITY. -->
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.CAPABILITY_CHANGED" />
+                <data
+                    android:host="*"
+                    android:path="/lull_watch"
+                    android:scheme="wear" />
+            </intent-filter>
+        </service>
 
         <!-- Quick Settings tiles, the counterpart of the iPhone app's Control Center controls. -->
         <service
