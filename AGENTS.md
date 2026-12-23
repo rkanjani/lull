@@ -70,6 +70,7 @@ protocol findings, copy, limits, defaults and tests. A change made only to one a
 | Tonight on the watch face | `LullWatchWidgets/TonightComplication.swift` | `android/wear/.../TonightComplication.kt`, `TonightTile.kt` |
 | Protocol tests | `BedJetKit/Tests/BedJetKitTests/CodecTests.swift`, `CodecV2Tests.swift`, `DiscoveryTests.swift` | `android/bedjetkit/src/test/.../CodecTest.kt`, `CodecV2Test.kt`, `DiscoveryTest.kt` |
 | App logic tests | | `android/app/src/test/.../ScheduleTest.kt` |
+| History tests | `LullTests/HistoryTests.swift` | `android/app/src/test/.../HistoryTest.kt` |
 | Choosing, switching and forgetting BedJets | `LullTests/DeviceSelectionTests.swift` | `android/app/src/androidTest/.../DeviceSelectionTest.kt` (on a device, since the model needs Android) |
 | Widget tests | `LullTests/WidgetTests.swift` | `android/app/src/test/.../WidgetTest.kt` |
 | Live Activity and Live Update tests | `LullTests/LiveStatusTests.swift`, `LiveActivitiesTests.swift`, `LullUITests/LiveActivityTests.swift` | `android/app/src/test/.../LiveStatusTest.kt`, `android/app/src/androidTest/.../LiveNotificationsTest.kt`, `LiveUpdateTest.kt` |
