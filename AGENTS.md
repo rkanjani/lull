@@ -85,8 +85,8 @@ protocol findings, copy, limits, defaults and tests. A change made only to one a
 | Release | `fastlane ios release`, `.github/workflows/app-store.yml` | `fastlane android release`, `.github/workflows/play-store.yml` |
 
 Launch flags match too: `-ephemeral`, `-demoElapsedMinutes`, `-demoLabelConnected`, `-demoHistory`,
-`-demoChoose`, `-demoFirstUnitAway` and `-logConnections` on iOS are the intent extras of the same names on
-Android. The watch apps take `-demo` (a pretend phone with the sample BedJets), `-demoHistory`,
+`-demoChoose`, `-demoFirstUnitAway`, `-demoFirmwareUpdate` and `-logConnections` on iOS are the intent extras of the
+same names on Android. The watch apps take `-demo` (a pretend phone with the sample BedJets), `-demoHistory`,
 `-demoElapsedMinutes` and `-ephemeral`, the Wear OS app as intent extras.
 
 The watch never reaches the BedJet itself. Lull on the phone runs each errand the watch asks for: it connects,
